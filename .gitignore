@@ -2,12 +2,20 @@
 
 # dependencies
 node_modules/
+node_modules2/
+node_modules3/
+node_modules4/
 
 # Expo
 .expo/
+.expo-*/
 dist/
 web-build/
+builds/
 expo-env.d.ts
+App_head_backup.tsx
+.vscode/
+.github/copilot-instructions.md
 
 # Native
 .kotlin/

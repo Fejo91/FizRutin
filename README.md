@@ -1,0 +1,43 @@
+# FizRutin
+
+Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, költések és bevásárlások követésére. Expo React Native és TypeScript alapú.
+
+## Fő funkciók
+
+- Ismétlődő vagy egyszeri fizetések és emlékeztetők, tényleges rendezési összeggel és időponttal.
+- Éves, féléves, negyedéves, havi, heti és napi ismétlődés; az éves tételek következő évi újramegjelenése beállítható.
+- Szerkeszthető, visszavonható és törölhető teljesítések; megjegyzések a kész kártyákon is láthatók.
+- Havi naptár, költéslista és többéves statisztikák.
+- Bevásárlólista opcionális árakkal, közös vásárlási gyűjtővel és folyamatos Android-értesítéssel.
+- Kézi költésrögzítés, QR/vonalkód-beolvasás és telefonos OCR-ből kimásolt nyugtaszöveg feldolgozása.
+- Teljes JSON-export és ellenőrzött, tranzakciós visszaállítás.
+
+## Adatmegőrzés
+
+- Az adatok helyben, automatikusan mentődnek, és normál alkalmazásfrissítéskor megmaradnak.
+- Az Android-adatbázis számára 50 MB-os keret van beállítva, így sok évnyi szöveges rekordnak marad tartaléka.
+- Az app kétgenerációs, gördülő eszközmentést tart fenn, és a mentési hibát láthatóan jelzi.
+- A kézi JSON-exportot rendszeresen külső helyre is el kell menteni. Az alkalmazás eltávolítása, az Android „Adatok törlése” művelete, a telefon elvesztése vagy gyári visszaállítása a helyi adatokat és a helyi gördülő mentést is eltávolíthatja.
+- A csomagazonosító (`com.sheva91.FizRutin`) és az EAS-projekt azonosítója kiadások között nem változtatható meg adatvesztés nélküli frissítéshez.
+
+## Fejlesztés és ellenőrzés
+
+1. `npm install`
+2. `npm start` vagy webes előnézethez `npm run web`
+3. Teljes ellenőrzés: `npm run check`
+4. Expo projektellenőrzés: `npx expo-doctor`
+
+## Android APK
+
+Az `eas.json` `preview` profilja telepíthető APK-t készít, automatikusan növelt Android-verziókóddal:
+
+```powershell
+eas build --platform android --profile preview
+```
+
+## Fontos fájlok
+
+- `App.tsx` – képernyők, üzleti logika, import/export és helyi mentés
+- `app.json` – Expo/Android konfiguráció és stabil csomagazonosító
+- `plugins/withAsyncStorageSize.js` – nagyobb Android AsyncStorage-adatbázis konfigurációja
+- `eas.json` – APK- és production buildprofilok

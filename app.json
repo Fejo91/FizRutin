@@ -2,29 +2,51 @@
   "expo": {
     "name": "FizRutin",
     "slug": "FizRutin",
-    "version": "1.0.0",
+    "version": "1.2.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "icon": "./assets/fizrutin-icon.png",
+    "userInterfaceStyle": "dark",
     "newArchEnabled": true,
     "splash": {
-      "image": "./assets/splash-icon.png",
+      "image": "./assets/fizrutin-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
+      "backgroundColor": "#07111f"
     },
     "ios": {
       "supportsTablet": true
     },
     "android": {
+      "allowBackup": true,
+      "permissions": [
+        "CAMERA",
+        "POST_NOTIFICATIONS"
+      ],
       "adaptiveIcon": {
-        "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#ffffff"
+        "foregroundImage": "./assets/fizrutin-icon.png",
+        "backgroundColor": "#07111f"
       },
       "edgeToEdgeEnabled": true,
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "package": "com.sheva91.FizRutin"
     },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "A FizRutin a blokkok QR-kódjának beolvasásához használja a kamerát.",
+          "recordAudioAndroid": false
+        }
+      ],
+      "expo-notifications",
+      "./plugins/withAsyncStorageSize"
+    ],
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "8a8b6110-af3d-4522-b951-0528b0bf8a28"
+      }
     }
   }
 }
