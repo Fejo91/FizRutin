@@ -5,7 +5,8 @@ Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, k
 ## Fő funkciók
 
 - Ismétlődő vagy egyszeri fizetések és emlékeztetők, tényleges rendezési összeggel és időponttal.
-- Éves, féléves, negyedéves, havi, heti és napi ismétlődés; az éves tételek következő évi újramegjelenése beállítható.
+- Éves, féléves, negyedéves, havi, heti és napi ismétlődés; rendezés után az újramegjelenés időszakkezdésre vagy az esedékesség előtti megadott napra állítható.
+- A rendezett kártya az aktív Teendők közül eltűnik, de az összecsukott előzményből vagy a közvetlen visszavonás gombbal helyreállítható.
 - Szerkeszthető, visszavonható és törölhető teljesítések; megjegyzések a kész kártyákon is láthatók.
 - Havi naptár, költéslista és többéves statisztikák.
 - Bevásárlólista opcionális árakkal, közös vásárlási gyűjtővel és folyamatos Android-értesítéssel.

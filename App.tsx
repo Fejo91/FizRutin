@@ -58,6 +58,7 @@ type Task = {
   paidAtByOccurrence?: Record<string, string>; // YYYY-MM-DD -> a rendezés tényleges időpontja ISO formátumban
   deletedOccurrences?: Record<string, boolean>; // YYYY-MM-DD -> előfordulás törölve
   billingPeriodLabel?: string; // Csak megjelenítési célú elszámolási időszak címke
+  reappearanceMode?: ReappearanceMode; // Mikor váljon újra aktuálissá a következő előfordulás
   predictiveWindowDays?: number;
   annualVisibleFromMonth?: number; // Éves kötelezettségnél ettől a hónaptól látható rendezésig (0-11)
   annualDisplayMonths?: number[]; // Régi mentések kompatibilitásához; betöltéskor kezdő hónappá migráljuk
@@ -76,6 +77,7 @@ type DueStatus = {
 
 type ActivityStatus = 'late' | 'active' | 'upcoming' | 'settled' | 'background';
 type VisibilityModeAfterPaid = 'hideUntilNext' | 'dimInCalendar' | 'alwaysShow';
+type ReappearanceMode = 'periodStart' | 'daysBeforeDue';
 type StatisticsBasis = 'dueDate' | 'coveragePeriod';
 
 type AppSettings = {
@@ -148,7 +150,7 @@ const SHOPPING_STORAGE_KEY = '@fizrutin/shopping-list';
 const SHOPPING_ACTIVE_STORAGE_KEY = '@fizrutin/shopping-active';
 const SHOPPING_NOTIFICATION_ID_KEY = '@fizrutin/shopping-notification-id';
 const TASK_NOTIFICATION_SCHEMA_STORAGE_KEY = '@fizrutin/task-notification-schema';
-const TASK_NOTIFICATION_SCHEMA_VERSION = 'annual-visible-from-v2';
+const TASK_NOTIFICATION_SCHEMA_VERSION = 'reappearance-rules-v3';
 const IMPORT_TRANSACTION_STORAGE_KEY = '@fizrutin/import-transaction';
 const LAST_EXPORT_AT_STORAGE_KEY = '@fizrutin/last-export-at';
 const MAX_IMPORT_TEXT_LENGTH = 20_000_000;
@@ -339,7 +341,7 @@ function createBackupPayload(
   settings: AppSettings
 ) {
   return {
-    version: 8 as const,
+    version: 9 as const,
     exportedAt: new Date().toISOString(),
     settings,
     tasks: tasks.map(({ notificationIds: _notificationIds, ...task }) => task),
@@ -435,8 +437,9 @@ function App() {
   const [note, setNote] = useState('');
   const [recurrence, setRecurrence] = useState<Task['recurrence']>(undefined);
   const [paymentType, setPaymentType] = useState<Task['paymentType']>(undefined);
-  const [autoRenew, setAutoRenew] = useState(false);
-  const [annualVisibleFromMonth, setAnnualVisibleFromMonth] = useState<number | null>(null);
+  const [reappearanceMode, setReappearanceMode] = useState<ReappearanceMode>('periodStart');
+  const [reappearanceDaysBefore, setReappearanceDaysBefore] = useState('7');
+  const [annualVisibleFromMonth, setAnnualVisibleFromMonth] = useState(0);
   const [endDate, setEndDate] = useState('');
   const [selectedItemType, setSelectedItemType] = useState<'payment' | 'reminder'>('payment');
   const [showAddModal, setShowAddModal] = useState(false);
@@ -453,7 +456,6 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [lastSnapshot, setLastSnapshot] = useState<Task[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
-  const [annualEditVisibleFromMonth, setAnnualEditVisibleFromMonth] = useState<number | null>(null);
   const [showDetailsModal, setShowDetailsModal] = useState(false);
   const [showAmountModal, setShowAmountModal] = useState(false);
   const [amountInput, setAmountInput] = useState('');
@@ -470,8 +472,7 @@ function App() {
   const [visibleCalendarIndex, setVisibleCalendarIndex] = useState(() => getBudapestToday().getMonth());
   const [activeTab, setActiveTab] = useState('Teendők');
   const [visibilityModeAfterPaid, setVisibilityModeAfterPaid] = useState<VisibilityModeAfterPaid>('dimInCalendar');
-  const [showBackgroundSectionExpanded, setShowBackgroundSectionExpanded] = useState(true);
-  const [showHiddenSettledOnTeendok, setShowHiddenSettledOnTeendok] = useState(false);
+  const [showBackgroundSectionExpanded, setShowBackgroundSectionExpanded] = useState(false);
   const [statisticsBasis, setStatisticsBasis] = useState<StatisticsBasis>('dueDate');
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [showReceiptScanner, setShowReceiptScanner] = useState(false);
@@ -581,9 +582,10 @@ function App() {
         if (parsed.visibilityModeAfterPaid) {
           setVisibilityModeAfterPaid(parsed.visibilityModeAfterPaid);
         }
-        if (parsed.showBackgroundSectionExpanded !== undefined) {
-          setShowBackgroundSectionExpanded(parsed.showBackgroundSectionExpanded);
-        }
+        // Az előzmények minden appindításkor összecsukva indulnak. A korábbi
+        // mentésekben eltárolt nyitott állapot nem teheti vissza a rendezett
+        // kártyákat a Teendők fő nézetébe.
+        setShowBackgroundSectionExpanded(false);
         if (parsed.statisticsBasis === 'coveragePeriod' || parsed.statisticsBasis === 'dueDate') {
           setStatisticsBasis(parsed.statisticsBasis);
         } else {
@@ -822,7 +824,7 @@ function App() {
     if (!loading && storageLoadSucceededRef.current.settings) {
       const settings: AppSettings = {
         visibilityModeAfterPaid,
-        showBackgroundSectionExpanded,
+        showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
       };
@@ -832,7 +834,6 @@ function App() {
     }
   }, [
     visibilityModeAfterPaid,
-    showBackgroundSectionExpanded,
     statisticsBasis,
     shoppingActive,
     loading,
@@ -872,7 +873,7 @@ function App() {
     const timeout = setTimeout(() => {
       const payload = createBackupPayload(tasks, expenses, shoppingItems, {
         visibilityModeAfterPaid,
-        showBackgroundSectionExpanded,
+        showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
       });
@@ -894,7 +895,6 @@ function App() {
     reportStorageWriteError,
     shoppingActive,
     shoppingItems,
-    showBackgroundSectionExpanded,
     statisticsBasis,
     storageLoadErrors.length,
     tasks,
@@ -912,7 +912,7 @@ function App() {
     ];
     const failed = report.filter((item) => !item.pass);
     if (failed.length > 0) {
-      console.warn('[CoverageTests] FAILED', failed);
+      console.warn('[CoverageTests] FAILED', JSON.stringify(failed));
     }
   }, []);
 
@@ -1207,8 +1207,9 @@ function App() {
     setNote('');
     setRecurrence(undefined);
     setPaymentType(undefined);
-    setAutoRenew(false);
-    setAnnualVisibleFromMonth(null);
+    setReappearanceMode('periodStart');
+    setReappearanceDaysBefore('7');
+    setAnnualVisibleFromMonth(0);
     setHasCoverage(false);
     setCoverageStartDate('');
     setCoverageEndDate('');
@@ -1235,9 +1236,12 @@ function App() {
     setNote(sourceTask.note ?? '');
     setRecurrence(sourceTask.recurrence);
     setPaymentType(sourceTask.paymentType);
-    setAutoRenew(Boolean(sourceTask.autoRenew));
+    setReappearanceMode(sourceTask.reappearanceMode ?? 'periodStart');
+    setReappearanceDaysBefore(String(
+      sourceTask.predictiveWindowDays ?? defaultPredictiveWindowDays(sourceTask.recurrence)
+    ));
     setAnnualVisibleFromMonth(
-      sourceTask.recurrence === 'éves' ? getAnnualVisibleFromMonth(sourceTask) : null
+      sourceTask.recurrence === 'éves' ? getAnnualVisibleFromMonth(sourceTask) : 0
     );
     setHasCoverage(sourceTask.coverageType === 'period');
     setCoverageStartDate(sourceTask.coverageStartDate ?? '');
@@ -1249,7 +1253,6 @@ function App() {
     setError(null);
     setShowDetailsModal(false);
     setSelectedTask(null);
-    setAnnualEditVisibleFromMonth(null);
     setNewPeriodStartDate('');
     setNewPeriodEndDate('');
     setNewPeriodAmount('');
@@ -1347,9 +1350,19 @@ function App() {
 
     const requestedRecurrence = paymentType === 'rezsi' ? 'havi' : recurrence;
     const finalRecurrence = scheduleLocked ? sourceTask?.recurrence : requestedRecurrence;
+    const reappearanceDaysText = reappearanceDaysBefore.trim();
+    const parsedReappearanceDays = Number(reappearanceDaysText);
+    if (
+      finalRecurrence &&
+      reappearanceMode === 'daysBeforeDue' &&
+      (!reappearanceDaysText || !Number.isInteger(parsedReappearanceDays) || parsedReappearanceDays < 0 || parsedReappearanceDays > 3650)
+    ) {
+      setError('Az újramegjelenés napjainak száma 0 és 3650 közötti egész szám legyen.');
+      return;
+    }
     if (
       finalRecurrence === 'éves' &&
-      annualVisibleFromMonth !== null &&
+      reappearanceMode === 'periodStart' &&
       annualVisibleFromMonth > dueMonth
     ) {
       setError('Az éves tétel kezdő megjelenési hónapja nem lehet későbbi az esedékesség hónapjánál.');
@@ -1435,9 +1448,16 @@ function App() {
       note: note.trim() || undefined,
       recurrence: finalRecurrence,
       paymentType: effectiveItemType === 'reminder' ? undefined : paymentType,
-      autoRenew: effectiveItemType === 'payment' ? autoRenew : false,
+      autoRenew: sourceTask?.autoRenew ?? false,
+      reappearanceMode: finalRecurrence ? reappearanceMode : undefined,
+      predictiveWindowDays:
+        finalRecurrence && reappearanceMode === 'daysBeforeDue'
+          ? parsedReappearanceDays
+          : !finalRecurrence && !sourceTask?.recurrence
+            ? sourceTask?.predictiveWindowDays
+            : undefined,
       annualVisibleFromMonth:
-        finalRecurrence === 'éves' ? (annualVisibleFromMonth ?? dueMonth) : undefined,
+        finalRecurrence === 'éves' ? annualVisibleFromMonth : undefined,
       billingPeriodLabel,
       coverageType: scheduleLocked && sourceTask
         ? sourceTask.coverageType
@@ -1473,7 +1493,6 @@ function App() {
         paidAmounts: sourceWithMaterializedHistory.paidAmounts,
         paidAtByOccurrence: sourceTask.paidAtByOccurrence,
         deletedOccurrences: sourceTask.deletedOccurrences,
-        predictiveWindowDays: sourceTask.predictiveWindowDays,
         notificationIds: sourceTask.notificationIds,
       });
       setTasks((current) => current.map((task) => {
@@ -1528,7 +1547,6 @@ function App() {
     allocationMode,
     amount,
     annualVisibleFromMonth,
-    autoRenew,
     coverageEndDate,
     coverageStartDate,
     editingTaskId,
@@ -1537,6 +1555,8 @@ function App() {
     markAsPaidOnCreate,
     note,
     paymentType,
+    reappearanceDaysBefore,
+    reappearanceMode,
     recurrence,
     resetTaskForm,
     selectedItemType,
@@ -1556,14 +1576,14 @@ function App() {
     ) => {
       const sourceTask = tasks.find((task) => task.id === id);
       if (!sourceTask) return;
+      const target = resolveTaskSettlementTarget(sourceTask, year, month, occurrenceKeyOverride);
+      const currentPaidState = isOccurrencePaid(
+        target.normalizedTask,
+        target.occurrenceKey,
+        target.targetYear,
+        target.targetMonth
+      );
       if (desiredPaidState !== undefined) {
-        const target = resolveTaskSettlementTarget(sourceTask, year, month, occurrenceKeyOverride);
-        const currentPaidState = isOccurrencePaid(
-          target.normalizedTask,
-          target.occurrenceKey,
-          target.targetYear,
-          target.targetMonth
-        );
         if (currentPaidState === desiredPaidState) return;
       }
       const updatedTask = toggleTaskPaidOccurrence(
@@ -1578,6 +1598,7 @@ function App() {
       setTasks((current) =>
         current.map((task) => task.id === id ? updatedTask : task)
       );
+      if (!currentPaidState) setShowBackgroundSectionExpanded(false);
       void replaceTaskNotifications(
         updatedTask,
         sourceTask.notificationIds ?? [],
@@ -1607,7 +1628,6 @@ function App() {
       if (selectedTask?.id === id || selectedTask?.parentTaskId === id) {
         setShowDetailsModal(false);
         setSelectedTask(null);
-        setAnnualEditVisibleFromMonth(null);
         setNewPeriodStartDate('');
         setNewPeriodEndDate('');
         setNewPeriodAmount('');
@@ -1873,7 +1893,7 @@ function App() {
   }, [taskChildrenByParentId, tasks, today]);
 
   const activeTeendokEntries = useMemo(
-    () => teendokEntries.filter((entry) => ['late', 'active', 'upcoming'].includes(entry.activityStatus)),
+    () => teendokEntries.filter((entry) => isTaskVisibleInActiveList(entry.activityStatus)),
     [teendokEntries]
   );
 
@@ -2227,9 +2247,6 @@ function App() {
         () => {
           const normalizedTask = normalizeTask(task);
           setSelectedTask(normalizedTask);
-          setAnnualEditVisibleFromMonth(
-            normalizedTask.recurrence === 'éves' ? getAnnualVisibleFromMonth(normalizedTask) : null
-          );
           setShowDetailsModal(true);
         },
         { confirmLabel: 'Részletek', tone: 'positive' }
@@ -2293,10 +2310,8 @@ function App() {
         settings?.visibilityModeAfterPaid === 'dimInCalendar'
           ? settings.visibilityModeAfterPaid
           : 'dimInCalendar',
-      showBackgroundSectionExpanded:
-        typeof settings?.showBackgroundSectionExpanded === 'boolean'
-          ? settings.showBackgroundSectionExpanded
-          : true,
+      // Ez csak átmeneti UI-állapot, import után is összecsukva induljon.
+      showBackgroundSectionExpanded: false,
       statisticsBasis:
         settings?.statisticsBasis === 'coveragePeriod' || settings?.statisticsBasis === 'dueDate'
           ? settings.statisticsBasis
@@ -2338,9 +2353,7 @@ function App() {
     setLastSnapshot(tasks);
     setTasks(localTasks);
     setVisibilityModeAfterPaid(settings.visibilityModeAfterPaid);
-    if (settings.showBackgroundSectionExpanded !== undefined) {
-      setShowBackgroundSectionExpanded(settings.showBackgroundSectionExpanded);
-    }
+    setShowBackgroundSectionExpanded(false);
     setStatisticsBasis(settings.statisticsBasis === 'coveragePeriod' ? 'coveragePeriod' : 'dueDate');
     setShoppingActive(nextShoppingActive);
     setExpenses(nextExpenses);
@@ -2357,7 +2370,6 @@ function App() {
     resetTaskForm();
     setShowDetailsModal(false);
     setSelectedTask(null);
-    setAnnualEditVisibleFromMonth(null);
     setNewPeriodStartDate('');
     setNewPeriodEndDate('');
     setNewPeriodAmount('');
@@ -2419,16 +2431,16 @@ function App() {
     const rawVersion = Array.isArray(parsedPayload) ? undefined : parsedPayload.version;
     if (
       rawVersion !== undefined &&
-      (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 8)
+      (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 9)
     ) {
       return rejectImport(
-        Number.isInteger(rawVersion) && rawVersion > 8
+        Number.isInteger(rawVersion) && rawVersion > 9
           ? 'A mentés az app egy újabb, még nem támogatott verziójából származik.'
           : 'A mentés verziószáma érvénytelen.'
       );
     }
 
-    const isCompleteBackupVersion = [5, 6, 7, 8].includes(rawVersion);
+    const isCompleteBackupVersion = [5, 6, 7, 8, 9].includes(rawVersion);
     if (isCompleteBackupVersion) {
       if (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings)) {
         return rejectImport(`A ${rawVersion}-os verziójú mentésből hiányoznak az érvényes beállítások.`);
@@ -2486,7 +2498,7 @@ function App() {
 
     const fallbackSettings: AppSettings = {
       visibilityModeAfterPaid,
-      showBackgroundSectionExpanded,
+      showBackgroundSectionExpanded: false,
       statisticsBasis,
       shoppingActive,
     };
@@ -2593,7 +2605,6 @@ function App() {
     normalizeImportedSettings,
     shoppingActive,
     shoppingItems,
-    showBackgroundSectionExpanded,
     statisticsBasis,
     visibilityModeAfterPaid,
   ]);
@@ -2625,7 +2636,7 @@ function App() {
       const fileUri = `${baseDir}fizrutin-export-${stamp}.json`;
       const payload = createBackupPayload(tasks, expenses, shoppingItems, {
         visibilityModeAfterPaid,
-        showBackgroundSectionExpanded,
+        showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
       });
@@ -2657,7 +2668,7 @@ function App() {
       console.warn('Export hiba', err);
       Alert.alert('Hiba', 'Nem sikerült az exportálás.');
     }
-  }, [tasks, expenses, shoppingItems, visibilityModeAfterPaid, showBackgroundSectionExpanded, statisticsBasis, shoppingActive]);
+  }, [tasks, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive]);
 
   const importAppData = useCallback(async () => {
     try {
@@ -2732,45 +2743,16 @@ function App() {
   const openTaskDetails = useCallback((task: Task) => {
     const normalizedTask = normalizeTask(task);
     setSelectedTask(normalizedTask);
-    setAnnualEditVisibleFromMonth(
-      normalizedTask.recurrence === 'éves' ? getAnnualVisibleFromMonth(normalizedTask) : null
-    );
     setShowDetailsModal(true);
   }, []);
 
   const closeDetailsModal = useCallback(() => {
     setShowDetailsModal(false);
     setSelectedTask(null);
-    setAnnualEditVisibleFromMonth(null);
     setNewPeriodStartDate('');
     setNewPeriodEndDate('');
     setNewPeriodAmount('');
   }, []);
-
-  const saveAnnualVisibility = useCallback(() => {
-    if (!selectedTask || selectedTask.recurrence !== 'éves' || annualEditVisibleFromMonth === null) return;
-    const sourceTask = tasks.find((task) => task.id === selectedTask.id);
-    if (!sourceTask) return;
-
-    const updatedTask = normalizeTask({
-      ...sourceTask,
-      annualVisibleFromMonth: annualEditVisibleFromMonth,
-      annualDisplayMonths: undefined,
-    });
-    setLastSnapshot(tasks);
-    setTasks((current) => current.map((task) => task.id === updatedTask.id ? updatedTask : task));
-    closeDetailsModal();
-
-    void replaceTaskNotifications(
-      updatedTask,
-      sourceTask.notificationIds ?? [],
-      (notificationIds) => {
-        setTasks((current) => current.map((task) =>
-          task.id === updatedTask.id ? { ...task, notificationIds } : task
-        ));
-      }
-    );
-  }, [annualEditVisibleFromMonth, closeDetailsModal, selectedTask, tasks]);
 
   const addNewPeriod = useCallback(() => {
     if (!selectedTask) return;
@@ -3067,10 +3049,10 @@ function App() {
           </View>
         ) : null}
 
-        {task.recurrence === 'éves' ? (
+        {task.recurrence ? (
           <View style={styles.taskInfoRow}>
             <MaterialCommunityIcons name="calendar-refresh-outline" size={16} color={colors.subtle} />
-            <Text style={styles.taskInfoText}>Újra látható: {formatAnnualVisibility(task)}</Text>
+            <Text style={styles.taskInfoText}>Újra aktuális: {formatTaskReappearance(task)}</Text>
           </View>
         ) : null}
 
@@ -3512,6 +3494,23 @@ function App() {
                   <Text style={styles.chipTextStrong}>Új tétel hozzáadása</Text>
                 </TouchableOpacity>
 
+                {lastSnapshot ? (
+                  <View style={styles.undoBanner}>
+                    <View style={styles.undoBannerCopy}>
+                      <MaterialCommunityIcons name="check-circle-outline" size={19} color={colors.success} />
+                      <Text style={styles.undoBannerText}>A legutóbbi tételmódosítás visszavonható.</Text>
+                    </View>
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      style={styles.undoBannerButton}
+                      onPress={undoLast}
+                    >
+                      <MaterialCommunityIcons name="undo-variant" size={17} color={colors.accent2} />
+                      <Text style={styles.undoBannerButtonText}>Visszavonás</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+
                 <View style={styles.sectionTitleRow}>
                   <Text style={styles.sectionTitle}>Aktív teendők</Text>
                   <View style={styles.sectionCountBadge}>
@@ -3531,29 +3530,19 @@ function App() {
                   <>
                     <TouchableOpacity
                       style={styles.backgroundHeader}
-                      onPress={() => {
-                        if (visibilityModeAfterPaid === 'hideUntilNext') {
-                          setShowHiddenSettledOnTeendok((prev) => !prev);
-                        } else {
-                          setShowBackgroundSectionExpanded((prev) => !prev);
-                        }
-                      }}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: showBackgroundSectionExpanded }}
+                      onPress={() => setShowBackgroundSectionExpanded((prev) => !prev)}
                     >
                       <Text style={styles.sectionDividerTitle}>
-                        {visibilityModeAfterPaid === 'hideUntilNext'
-                          ? `Rejtett / háttérben lévő tételek (${backgroundTeendokEntries.length})`
-                          : `Háttérben / rendezett (${backgroundTeendokEntries.length})`}
+                        {`Rendezett / még nem aktuális (${backgroundTeendokEntries.length})`}
                       </Text>
                       <Text style={styles.backgroundHeaderIcon}>
-                        {(visibilityModeAfterPaid === 'hideUntilNext'
-                          ? showHiddenSettledOnTeendok
-                          : showBackgroundSectionExpanded) ? '▲' : '▼'}
+                        {showBackgroundSectionExpanded ? '▲' : '▼'}
                       </Text>
                     </TouchableOpacity>
 
-                    {(visibilityModeAfterPaid === 'hideUntilNext'
-                      ? showHiddenSettledOnTeendok
-                      : showBackgroundSectionExpanded)
+                    {showBackgroundSectionExpanded
                       ? backgroundTeendokEntries.map((entry) => renderTeendokCard(entry, true))
                       : null}
                   </>
@@ -3710,20 +3699,10 @@ function App() {
                           return taskMonthIdx >= startIdx && taskMonthIdx <= endIdx;
                         }
 
-                        // Éves tétel: a beállított kezdő hónaptól (de legkésőbb
-                        // az esedékességtől) rendezésig minden hónapban látható.
+                        // Éves tétel: az újramegjelenési szabály kezdetétől,
+                        // rendezés nélkül pedig az esedékesség után is látható.
                         if (t.recurrence === 'éves') {
-                          const firstDueYear = t.dueYear ?? taskYear;
-                          if (m.year < firstDueYear) return false;
-                          if (t.endDueMonth !== undefined) {
-                            const endIdx = (t.endDueYear ?? firstDueYear) * 12 + t.endDueMonth;
-                            if (taskMonthIdx > endIdx) return false;
-                          }
-                          const anchorKey = getTaskOccurrenceKey(t, m.year, t.dueMonth);
-                          const isPaidForYear = isOccurrencePaid(t, anchorKey, m.year, t.dueMonth);
-                          if (isPaidForYear) return m.month === t.dueMonth;
-                          const firstVisibleMonth = Math.min(getAnnualVisibleFromMonth(t), t.dueMonth);
-                          return m.month >= firstVisibleMonth;
+                          return getAnnualCalendarOccurrenceYear(t, m.year, m.month, today) !== null;
                         }
 
                         // Negyedéves és féléves: ha elmaradás van, jelenjenek meg folyamatosan a következő ciklusig.
@@ -3767,14 +3746,25 @@ function App() {
                         return false;
                       })
                       // Minden releváns hónap megjelenhet a horizontig
-                      .filter((t) => !isOccurrenceDeleted(
-                        t,
-                        getTaskOccurrenceKey(t, m.year, t.recurrence === 'éves' ? t.dueMonth : m.month)
-                      ))
+                      .filter((t) => {
+                        const occurrenceYear = t.recurrence === 'éves'
+                          ? (getAnnualCalendarOccurrenceYear(t, m.year, m.month, today) ?? m.year)
+                          : m.year;
+                        return !isOccurrenceDeleted(
+                          t,
+                          getTaskOccurrenceKey(t, occurrenceYear, t.recurrence === 'éves' ? t.dueMonth : m.month)
+                        );
+                      })
                       .map((t) => {
+                        const occurrenceYear = t.recurrence === 'éves'
+                          ? (getAnnualCalendarOccurrenceYear(t, m.year, m.month, today) ?? m.year)
+                          : m.year;
                         const occurrenceMonth = t.recurrence === 'éves' ? t.dueMonth : m.month;
-                        const occurrenceKey = getTaskOccurrenceKey(t, m.year, occurrenceMonth);
-                        return ({ ...t, paid: isOccurrencePaid(t, occurrenceKey, m.year, occurrenceMonth) } as Task);
+                        const occurrenceKey = getTaskOccurrenceKey(t, occurrenceYear, occurrenceMonth);
+                        return ({
+                          ...t,
+                          paid: isOccurrencePaid(t, occurrenceKey, occurrenceYear, occurrenceMonth),
+                        } as Task);
                       })
                       .concat(recurringTaskOccurrences);
                     const completedCount = items.filter((t) => t.paid).length;
@@ -3953,27 +3943,35 @@ function App() {
                                         </TouchableOpacity>
                                       )}
                                       {tasksToShow.map((task, idx) => {
+                                        const occurrenceYear = task.recurrence === 'éves'
+                                          ? (getAnnualCalendarOccurrenceYear(task, m.year, m.month, today) ?? m.year)
+                                          : m.year;
                                         const occurrenceMonth = task.recurrence === 'éves' ? task.dueMonth : m.month;
+                                        const isAnnualPreview = task.recurrence === 'éves' && (
+                                          occurrenceYear !== m.year || occurrenceMonth !== m.month
+                                        );
                                         const occurrenceKey = task.id.includes('-') && task.parentTaskId
                                           ? toLocalDateKey(m.year, m.month, task.dueDay ?? 1)
-                                          : getTaskOccurrenceKey(task, m.year, occurrenceMonth);
+                                          : getTaskOccurrenceKey(task, occurrenceYear, occurrenceMonth);
                                         const originalTaskId = task.parentTaskId || task.id;
                                         const originalTask = taskById.get(originalTaskId);
                                         const isPaid = task.paid;
                                         const activityStatus = getOccurrenceActivityStatus(
                                           originalTask ?? task,
                                           new Date(
-                                            m.year,
+                                            occurrenceYear,
                                             occurrenceMonth,
-                                            task.dueDay ?? resolveOccurrenceDay(task, m.year, occurrenceMonth)
+                                            task.dueDay ?? resolveOccurrenceDay(task, occurrenceYear, occurrenceMonth)
                                           ),
                                           today
                                         );
-                                        const isBackgroundOccurrence = activityStatus === 'settled' || activityStatus === 'background';
-                                        const shouldHideByVisibilityMode =
-                                          visibilityModeAfterPaid === 'hideUntilNext' && isBackgroundOccurrence;
-                                        const shouldDimByVisibilityMode =
-                                          visibilityModeAfterPaid === 'dimInCalendar' && isBackgroundOccurrence;
+                                        const isSettledOccurrence = isPaid || activityStatus === 'settled';
+                                        const calendarPresentation = getCalendarOccurrencePresentation(
+                                          isSettledOccurrence,
+                                          visibilityModeAfterPaid
+                                        );
+                                        const shouldHideByVisibilityMode = calendarPresentation === 'hidden';
+                                        const shouldDimByVisibilityMode = calendarPresentation === 'dimmed';
                                         const startYear = task.dueYear ?? m.year;
                                         const endYear = task.endDueYear ?? startYear;
                                         const isBillingPeriodBased =
@@ -3994,6 +3992,16 @@ function App() {
                                                 dueDay: task.endDueDay ?? task.dueDay,
                                               })}`)
                                             : undefined;
+                                        const compactMeta = [
+                                          task.itemType === 'payment' && task.paymentType
+                                            ? task.paymentType
+                                            : undefined,
+                                          task.recurrence,
+                                          isAnnualPreview
+                                            ? `esedékes: ${occurrenceYear}. ${months[task.dueMonth]} ${task.dueDay ?? 1}.`
+                                            : undefined,
+                                          isBillingPeriodBased ? 'időszakos elszámolás' : undefined,
+                                        ].filter((value): value is string => Boolean(value)).join(' · ');
                                         const handleCalendarPaidPress = () => {
                                           // Heti ismétlődés kezelése
                                           if (task.id.includes('-') && task.parentTaskId) {
@@ -4034,24 +4042,24 @@ function App() {
                                             : m.month;
                                           const currentOccurrenceKey = getTaskOccurrenceKey(
                                             normalizedTaskData,
-                                            m.year,
+                                            occurrenceYear,
                                             normalizedOccurrenceMonth
                                           );
                                           const taskIsPaid = isOccurrencePaid(
                                             normalizedTaskData,
                                             currentOccurrenceKey,
-                                            m.year,
+                                            occurrenceYear,
                                             normalizedOccurrenceMonth
                                           );
 
                                           if (normalizedTaskData.itemType === 'reminder') {
-                                            togglePaidForMonth(task.id, m.year, normalizedOccurrenceMonth);
+                                            togglePaidForMonth(task.id, occurrenceYear, normalizedOccurrenceMonth);
                                             return;
                                           }
 
                                           if (taskIsPaid) {
                                             if (Platform.OS === 'web') {
-                                              togglePaidForMonth(task.id, m.year, normalizedOccurrenceMonth);
+                                              togglePaidForMonth(task.id, occurrenceYear, normalizedOccurrenceMonth);
                                               return;
                                             }
                                             Alert.alert(
@@ -4062,7 +4070,7 @@ function App() {
                                                 {
                                                   text: 'Igen',
                                                   onPress: () => {
-                                                    togglePaidForMonth(task.id, m.year, normalizedOccurrenceMonth);
+                                                    togglePaidForMonth(task.id, occurrenceYear, normalizedOccurrenceMonth);
                                                   },
                                                 },
                                               ]
@@ -4071,7 +4079,7 @@ function App() {
                                             // Havi ismétlődő (rezsi) tételeknél: kérdezzük meg, egy hónapra vagy időszakra fizetnél
                                             if (normalizedTaskData.recurrence === 'havi') {
                                               if (Platform.OS === 'web') {
-                                                setPendingPayment({ id: task.id, year: m.year, month: m.month });
+                                                setPendingPayment({ id: task.id, year: occurrenceYear, month: m.month });
                                                 setShowAmountModal(true);
                                                 return;
                                               }
@@ -4083,7 +4091,7 @@ function App() {
                                                   {
                                                     text: 'Egy hónapra',
                                                     onPress: () => {
-                                                      setPendingPayment({ id: task.id, year: m.year, month: m.month });
+                                                      setPendingPayment({ id: task.id, year: occurrenceYear, month: m.month });
                                                       setShowAmountModal(true);
                                                     },
                                                   },
@@ -4096,7 +4104,11 @@ function App() {
                                                 ]
                                               );
                                             } else {
-                                              setPendingPayment({ id: task.id, year: m.year, month: m.month });
+                                              setPendingPayment({
+                                                id: task.id,
+                                                year: occurrenceYear,
+                                                month: normalizedOccurrenceMonth,
+                                              });
                                               setShowAmountModal(true);
                                             }
                                           }
@@ -4109,6 +4121,7 @@ function App() {
                                             key={task.id}
                                             style={[
                                               styles.calendarCard,
+                                              styles.calendarTaskCard,
                                               isPaid ? styles.calendarCardPaid : styles.calendarCardUnpaid,
                                               shouldDimByVisibilityMode && styles.calendarCardBackground,
                                               group.isMultiple && isExpanded && styles.calendarCardExpanded,
@@ -4116,124 +4129,129 @@ function App() {
                                             onPress={handleCalendarPaidPress}
                                             activeOpacity={0.88}
                                           >
-                                            <TouchableOpacity
-                                              style={[
-                                                styles.calendarCardDay,
-                                                isPaid ? styles.calendarCardDayPaid : styles.calendarCardDayUnpaid,
-                                              ]}
-                                              onPress={(event) => {
-                                                event.stopPropagation();
-                                                openAddModalForDate(m.year, m.month, task.dueDay);
-                                              }}
-                                            >
-                                              {isPaid && <Text style={styles.calendarCheckmark}>✓</Text>}
-                                              <Text style={styles.calendarCardDayText}>
-                                                {task.recurrence === 'éves' && m.month !== task.dueMonth
-                                                  ? '↗'
-                                                  : (task.dueDay ?? '?')}
-                                              </Text>
-                                            </TouchableOpacity>
-                                            <View style={styles.calendarCardContent}>
-                                              <Text
-                                                style={[
-                                                  styles.calendarCardTitle,
-                                                  isPaid && styles.calendarCardTitlePaid,
-                                                ]}
-                                              >
-                                                {task.title}
-                                              </Text>
-                                              <Text style={styles.calendarCardAmount}>
-                                                {task.itemType === 'reminder' ? (
-                                                  <Text style={{ fontStyle: 'italic', color: colors.accent2 }}>Emlékeztető</Text>
-                                                ) : (
-                                                  (() => {
-                                                    // Intervallum gyerek: saját paidAmounts-ot használ
-                                                    if (task.endDueMonth !== undefined && task.parentTaskId) {
-                                                      const paidAmount = task.paidAmounts?.[occurrenceKey];
-                                                      if (paidAmount !== undefined) {
-                                                        return `${formatAmount(paidAmount)} (fizetve)`;
-                                                      }
-                                                    } else {
-                                                      // Napi/heti occurrence vagy normál task: originalTask paidAmounts-ot használ
-                                                      const paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
-                                                      if (paidAmount !== undefined) {
-                                                        return `${formatAmount(paidAmount)} (fizetve)`;
-                                                      }
-                                                    }
-                                                    const displayAmount = (task.monthlyAmount ?? task.amount ?? 0);
-                                                    return formatAmount(displayAmount);
-                                                  })()
-                                                )}
-                                              </Text>
-                                              {task.note ? (
-                                                <Text style={styles.calendarCardNote} numberOfLines={1}>
-                                                  {task.note}
-                                                </Text>
-                                              ) : null}
-                                              {task.itemType === 'payment' && task.paymentType ? (
-                                                <Text style={styles.calendarCardMetaTiny}>Típus: {task.paymentType}</Text>
-                                              ) : null}
-                                              {task.recurrence ? (
-                                                <Text style={styles.calendarCardMetaTiny}>Gyakoriság: {task.recurrence}</Text>
-                                              ) : null}
-                                              {task.recurrence === 'éves' && m.month !== task.dueMonth ? (
-                                                <Text style={styles.calendarCardMetaTiny}>
-                                                  Esedékes: {months[task.dueMonth]} {task.dueDay ?? 1}.
-                                                </Text>
-                                              ) : null}
-                                              {isBillingPeriodBased ? (
-                                                <Text style={styles.calendarCardMetaTiny}>elszámolási időszak alapú</Text>
-                                              ) : null}
-                                              {intervalLabel ? (
-                                                <Text style={styles.calendarCardMetaTiny}>{intervalLabel}</Text>
-                                              ) : null}
-                                              {isBillingPeriodBased && isSplitAcrossMonths && task.amount !== undefined ? (
-                                                <Text style={styles.calendarCardMetaTiny}>Teljes: {formatAmount(task.amount)}</Text>
-                                              ) : null}
-                                              {task.coverageType === 'period' && task.coverageStartDate && task.coverageEndDate ? (
-                                                <Text style={styles.calendarCardMetaTiny}>
-                                                  Időszak: {task.coverageStartDate} – {task.coverageEndDate}
-                                                </Text>
-                                              ) : null}
-                                            </View>
-                                            <TouchableOpacity
-                                              style={styles.monthPaidButton}
-                                              onPress={(event) => {
-                                                event.stopPropagation();
-                                                handleCalendarPaidPress();
-                                              }}
-                                            >
-                                              <Text style={styles.monthPaidText}>
-                                                {task.itemType === 'reminder'
-                                                  ? isPaid
-                                                    ? 'Visszavonás'
-                                                    : 'Teljesítés'
-                                                  : isPaid
-                                                    ? 'Vissza'
-                                                    : 'Fizetés'}
-                                              </Text>
-                                            </TouchableOpacity>
-                                            <TouchableOpacity
-                                              style={styles.monthDeleteButton}
-                                              onPress={(event) => {
-                                                event.stopPropagation();
-                                                handleDeleteOccurrenceDirect(task, m.year, m.month, occurrenceKey);
-                                              }}
-                                            >
-                                              <Text style={styles.monthDeleteText}>Törlés</Text>
-                                            </TouchableOpacity>
-                                            {task.recurrence ? (
+                                            <View style={styles.calendarCardMainRow}>
                                               <TouchableOpacity
-                                                style={styles.monthSeriesDeleteButton}
+                                                style={[
+                                                  styles.calendarCardDay,
+                                                  isPaid ? styles.calendarCardDayPaid : styles.calendarCardDayUnpaid,
+                                                ]}
                                                 onPress={(event) => {
                                                   event.stopPropagation();
-                                                  handleDeleteSeriesDirect(task);
+                                                  openAddModalForDate(occurrenceYear, occurrenceMonth, task.dueDay);
                                                 }}
                                               >
-                                                <Text style={styles.monthSeriesDeleteText}>Sorozat</Text>
+                                                {isPaid && <Text style={styles.calendarCheckmark}>✓</Text>}
+                                                <Text style={styles.calendarCardDayText}>
+                                                  {isAnnualPreview
+                                                    ? '↗'
+                                                    : (task.dueDay ?? '?')}
+                                                </Text>
                                               </TouchableOpacity>
-                                            ) : null}
-                                            <View style={[styles.calendarDot, isPaid && styles.calendarDotPaid]} />
+                                              <View style={styles.calendarCardContent}>
+                                                <View style={styles.calendarCardTitleRow}>
+                                                  <Text
+                                                    numberOfLines={2}
+                                                    ellipsizeMode="tail"
+                                                    style={[
+                                                      styles.calendarCardTitle,
+                                                      styles.calendarTaskCardTitle,
+                                                      isPaid && styles.calendarCardTitlePaid,
+                                                    ]}
+                                                  >
+                                                    {task.title}
+                                                  </Text>
+                                                  <View style={[styles.calendarDot, isPaid && styles.calendarDotPaid]} />
+                                                </View>
+                                                <Text style={styles.calendarCardAmount} numberOfLines={1}>
+                                                  {task.itemType === 'reminder' ? (
+                                                    <Text style={{ fontStyle: 'italic', color: colors.accent2 }}>Emlékeztető</Text>
+                                                  ) : (
+                                                    (() => {
+                                                      // Intervallum gyerek: saját paidAmounts-ot használ
+                                                      if (task.endDueMonth !== undefined && task.parentTaskId) {
+                                                        const paidAmount = task.paidAmounts?.[occurrenceKey];
+                                                        if (paidAmount !== undefined) {
+                                                          return `${formatAmount(paidAmount)} (fizetve)`;
+                                                        }
+                                                      } else {
+                                                        // Napi/heti occurrence vagy normál task: originalTask paidAmounts-ot használ
+                                                        const paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
+                                                        if (paidAmount !== undefined) {
+                                                          return `${formatAmount(paidAmount)} (fizetve)`;
+                                                        }
+                                                      }
+                                                      const displayAmount = (task.monthlyAmount ?? task.amount ?? 0);
+                                                      return formatAmount(displayAmount);
+                                                    })()
+                                                  )}
+                                                </Text>
+                                                {task.note ? (
+                                                  <Text style={styles.calendarCardNote} numberOfLines={1} ellipsizeMode="tail">
+                                                    {task.note}
+                                                  </Text>
+                                                ) : null}
+                                                {compactMeta ? (
+                                                  <Text style={styles.calendarCardMetaTiny} numberOfLines={2}>
+                                                    {compactMeta}
+                                                  </Text>
+                                                ) : null}
+                                                {intervalLabel ? (
+                                                  <Text style={styles.calendarCardMetaTiny} numberOfLines={2}>{intervalLabel}</Text>
+                                                ) : null}
+                                                {isBillingPeriodBased && isSplitAcrossMonths && task.amount !== undefined ? (
+                                                  <Text style={styles.calendarCardMetaTiny}>Teljes: {formatAmount(task.amount)}</Text>
+                                                ) : null}
+                                                {task.coverageType === 'period' && task.coverageStartDate && task.coverageEndDate ? (
+                                                  <Text style={styles.calendarCardMetaTiny} numberOfLines={2}>
+                                                    Időszak: {task.coverageStartDate} – {task.coverageEndDate}
+                                                  </Text>
+                                                ) : null}
+                                              </View>
+                                            </View>
+                                            <View style={styles.calendarCardActions}>
+                                              <TouchableOpacity
+                                                style={[styles.monthPaidButton, styles.calendarCardActionButton]}
+                                                onPress={(event) => {
+                                                  event.stopPropagation();
+                                                  handleCalendarPaidPress();
+                                                }}
+                                              >
+                                                <Text style={styles.monthPaidText}>
+                                                  {task.itemType === 'reminder'
+                                                    ? isPaid
+                                                      ? 'Visszavonás'
+                                                      : 'Teljesítés'
+                                                    : isPaid
+                                                      ? 'Vissza'
+                                                      : 'Fizetés'}
+                                                </Text>
+                                              </TouchableOpacity>
+                                              <TouchableOpacity
+                                                style={[styles.monthDeleteButton, styles.calendarCardActionButton]}
+                                                onPress={(event) => {
+                                                  event.stopPropagation();
+                                                  handleDeleteOccurrenceDirect(
+                                                    task,
+                                                    occurrenceYear,
+                                                    occurrenceMonth,
+                                                    occurrenceKey
+                                                  );
+                                                }}
+                                              >
+                                                <Text style={styles.monthDeleteText}>Törlés</Text>
+                                              </TouchableOpacity>
+                                              {task.recurrence ? (
+                                                <TouchableOpacity
+                                                  style={[styles.monthSeriesDeleteButton, styles.calendarCardActionButton]}
+                                                  onPress={(event) => {
+                                                    event.stopPropagation();
+                                                    handleDeleteSeriesDirect(task);
+                                                  }}
+                                                >
+                                                  <Text style={styles.monthSeriesDeleteText}>Sorozat</Text>
+                                                </TouchableOpacity>
+                                              ) : null}
+                                            </View>
                                           </TouchableOpacity>
                                         );
                                       })}
@@ -5383,8 +5401,10 @@ function App() {
                       <MaterialCommunityIcons name="eye-outline" size={19} color={colors.accent2} />
                     </View>
                     <View style={styles.settingsCardCopy}>
-                      <Text style={styles.cardTitle}>Megjelenés</Text>
-                      <Text style={styles.cardMeta}>A már rendezett tételek láthatósága.</Text>
+                      <Text style={styles.cardTitle}>Rendezett tételek a naptárban</Text>
+                      <Text style={styles.cardMeta}>
+                        A Teendők aktív listájából rendezéskor mindig eltűnnek; itt csak a naptári előzmény láthatóságát állítod.
+                      </Text>
                     </View>
                   </View>
                   <View style={[styles.visibilityModeRow, { marginTop: 12 }]}>
@@ -6009,91 +6029,120 @@ function App() {
                   </View>
                 </View>
               </View>
-              {(paymentType === 'rezsi' ? 'havi' : recurrence) === 'éves' && (
-                <View style={styles.formRow}>
+              {(paymentType === 'rezsi' ? 'havi' : recurrence) ? (
+                <View style={styles.reappearancePanel}>
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.label}>Újra látható ettől a hónaptól</Text>
+                    <Text style={styles.label}>Rendezés után mikor jelenjen meg újra?</Text>
                     <Text style={styles.helper}>
-                      A következő években ettől a hónaptól folyamatosan előtérben marad, amíg az adott évre nem rendezed.
+                      Az ismétlődés automatikusan létrehozza a következő alkalmat. Itt azt állítod be, mikortól kerüljön vissza az aktív teendők közé és mikor kapj róla első értesítést.
                     </Text>
                     <View style={[styles.chipRow, styles.chipRowWrap]}>
                       <TouchableOpacity
                         accessibilityRole="radio"
-                        accessibilityState={{ checked: annualVisibleFromMonth === null }}
-                        style={[styles.chipSmall, annualVisibleFromMonth === null && styles.chipSmallActive]}
-                        onPress={() => setAnnualVisibleFromMonth(null)}
+                        accessibilityState={{ checked: reappearanceMode === 'periodStart' }}
+                        style={[styles.chipSmall, reappearanceMode === 'periodStart' && styles.chipSmallActive]}
+                        onPress={() => setReappearanceMode('periodStart')}
                       >
-                        <Text style={[styles.chipSmallText, annualVisibleFromMonth === null && styles.chipSmallTextActive]}>
-                          Esedékességtől
+                        <Text style={[styles.chipSmallText, reappearanceMode === 'periodStart' && styles.chipSmallTextActive]}>
+                          Időszak elején
                         </Text>
                       </TouchableOpacity>
-                      {months.map((monthName, monthIndex) => {
-                        const selected = annualVisibleFromMonth === monthIndex;
-                        const parsedDueMonth = parseMonthDay(startDate)?.dueMonth;
-                        const disabled = parsedDueMonth !== undefined && monthIndex > parsedDueMonth;
+                      <TouchableOpacity
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: reappearanceMode === 'daysBeforeDue' }}
+                        style={[styles.chipSmall, reappearanceMode === 'daysBeforeDue' && styles.chipSmallActive]}
+                        onPress={() => setReappearanceMode('daysBeforeDue')}
+                      >
+                        <Text style={[styles.chipSmallText, reappearanceMode === 'daysBeforeDue' && styles.chipSmallTextActive]}>
+                          Esedékesség előtt
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+
+                    {reappearanceMode === 'daysBeforeDue' ? (
+                      <View style={styles.reappearanceDaysRow}>
+                        <TextInput
+                          accessibilityLabel="Újramegjelenés napokkal az esedékesség előtt"
+                          placeholder="7"
+                          placeholderTextColor={colors.muted}
+                          keyboardType="number-pad"
+                          value={reappearanceDaysBefore}
+                          onChangeText={(value) => setReappearanceDaysBefore(value.replace(/\D/g, '').slice(0, 4))}
+                          style={[styles.input, styles.reappearanceDaysInput]}
+                          maxLength={4}
+                        />
+                        <Text style={styles.reappearanceDaysLabel}>nappal az esedékesség előtt</Text>
+                      </View>
+                    ) : null}
+
+                    {reappearanceMode === 'periodStart' &&
+                    (paymentType === 'rezsi' ? 'havi' : recurrence) === 'éves' ? (
+                      <>
+                        <Text style={[styles.label, styles.reappearanceSubLabel]}>Éves tételnél ettől a hónaptól</Text>
+                        <View style={[styles.chipRow, styles.chipRowWrap]}>
+                          {months.map((monthName, monthIndex) => {
+                            const selected = annualVisibleFromMonth === monthIndex;
+                            const parsedDueMonth = parseMonthDay(startDate)?.dueMonth;
+                            const disabled = parsedDueMonth !== undefined && monthIndex > parsedDueMonth;
+                            return (
+                              <TouchableOpacity
+                                key={monthName}
+                                accessibilityRole="radio"
+                                accessibilityState={{ checked: selected }}
+                                disabled={disabled}
+                                style={[styles.chipSmall, selected && styles.chipSmallActive, disabled && styles.buttonDisabled]}
+                                onPress={() => setAnnualVisibleFromMonth(monthIndex)}
+                              >
+                                <Text style={[styles.chipSmallText, selected && styles.chipSmallTextActive]}>
+                                  {monthName.slice(0, 3)}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                        <Text style={styles.helper}>
+                          Január választásakor a rendezett éves tétel a következő év januárjától jelenik meg újra. Legkésőbb az esedékesség hónapját választhatod.
+                        </Text>
+                      </>
+                    ) : (
+                      <Text style={styles.helper}>
+                        {reappearanceMode === 'periodStart'
+                          ? 'A következő napi alkalom aznap, a heti a hétfőn, a havi és hosszabb ciklus az esedékességi hónap első napján válik aktuálissá.'
+                          : 'A 0 érték azt jelenti, hogy csak az esedékesség napján jelenik meg újra.'}
+                      </Text>
+                    )}
+                  </View>
+                </View>
+              ) : null}
+              {selectedItemType === 'payment' ? (
+                <View style={styles.formRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.label}>Típus</Text>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.horizontalChipRow}>
+                      {(['rezsi', 'előfizetés', 'egyéb', 'nincs összeg'] as const).map((p) => {
+                        const disabled = Boolean(
+                          taskEditScheduleLocked && p === 'rezsi' && editingTask?.recurrence !== 'havi'
+                        );
                         return (
                           <TouchableOpacity
-                            key={monthName}
-                            accessibilityRole="radio"
-                            accessibilityState={{ checked: selected }}
+                            key={p}
                             disabled={disabled}
-                            style={[styles.chipSmall, selected && styles.chipSmallActive, disabled && styles.buttonDisabled]}
-                            onPress={() => setAnnualVisibleFromMonth(monthIndex)}
+                            style={[
+                              styles.chipSmall,
+                              paymentType === p && styles.chipSmallActive,
+                              disabled && styles.buttonDisabled,
+                            ]}
+                            onPress={() => setPaymentType(paymentType === p ? undefined : p)}
                           >
-                            <Text style={[styles.chipSmallText, selected && styles.chipSmallTextActive]}>
-                              {monthName.slice(0, 3)}
+                            <Text style={[styles.chipSmallText, paymentType === p && styles.chipSmallTextActive]}>
+                              {p.charAt(0).toUpperCase() + p.slice(1)}
                             </Text>
                           </TouchableOpacity>
                         );
                       })}
-                    </View>
-                    <Text style={styles.helper}>
-                      Példa: Január választásakor a 2026-ban rendezett éves tétel 2027 januárjától ismét látható lesz, és rendezésig az is marad. Legkésőbb az esedékesség hónapját választhatod.
-                    </Text>
+                    </ScrollView>
                   </View>
                 </View>
-              )}
-              {selectedItemType === 'payment' ? (
-                <>
-                  <View style={styles.formRow}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.label}>Típus</Text>
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
-                        {(['rezsi', 'előfizetés', 'egyéb', 'nincs összeg'] as const).map((p) => {
-                          const disabled = Boolean(
-                            taskEditScheduleLocked && p === 'rezsi' && editingTask?.recurrence !== 'havi'
-                          );
-                          return (
-                            <TouchableOpacity
-                              key={p}
-                              disabled={disabled}
-                              style={[
-                                styles.chipSmall,
-                                paymentType === p && styles.chipSmallActive,
-                                disabled && styles.buttonDisabled,
-                              ]}
-                              onPress={() => setPaymentType(paymentType === p ? undefined : p)}
-                            >
-                              <Text style={[styles.chipSmallText, paymentType === p && styles.chipSmallTextActive]}>
-                                {p.charAt(0).toUpperCase() + p.slice(1)}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </ScrollView>
-                    </View>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.checkRow}
-                    onPress={() => setAutoRenew(!autoRenew)}
-                    activeOpacity={0.7}
-                  >
-                    <View style={[styles.checkbox, autoRenew && styles.checkboxOn]}>
-                      {autoRenew && <View style={styles.checkboxDot} />}
-                    </View>
-                    <Text style={styles.checkLabel}>Automatikus megújulás</Text>
-                  </TouchableOpacity>
-                </>
               ) : null}
               {error ? <Text style={styles.errorText}>{error}</Text> : null}
               <View style={styles.modalActions}>
@@ -6124,7 +6173,7 @@ function App() {
             </View>
             <Text style={styles.helper}>Illeszd be az exportált JSON teljes tartalmát.</Text>
             <TextInput
-              placeholder={'{ "version": 8, "settings": ..., "tasks": [...] }'}
+              placeholder={'{ "version": 9, "settings": ..., "tasks": [...] }'}
               placeholderTextColor={colors.muted}
               value={pasteImportText}
               onChangeText={setPasteImportText}
@@ -6260,40 +6309,6 @@ function App() {
                 </TouchableOpacity>
               </View>
             </View>
-            {selectedTask?.recurrence === 'éves' && annualEditVisibleFromMonth !== null ? (
-              <View style={styles.annualEditorCard}>
-                <Text style={styles.detailsSubtitle}>Éves újramegjelenés</Text>
-                <Text style={styles.helper}>
-                  Ettől a hónaptól a tétel minden évben látható marad, amíg arra az évre nem rendezed. A kezdés nem lehet későbbi az esedékesség hónapjánál.
-                </Text>
-                <View style={[styles.chipRow, styles.chipRowWrap]}>
-                  {months.map((monthName, monthIndex) => {
-                    const selected = annualEditVisibleFromMonth === monthIndex;
-                    const disabled = monthIndex > selectedTask.dueMonth;
-                    return (
-                      <TouchableOpacity
-                        key={monthName}
-                        accessibilityRole="radio"
-                        accessibilityState={{ checked: selected }}
-                        disabled={disabled}
-                        style={[styles.chipSmall, selected && styles.chipSmallActive, disabled && styles.buttonDisabled]}
-                        onPress={() => setAnnualEditVisibleFromMonth(monthIndex)}
-                      >
-                        <Text style={[styles.chipSmallText, selected && styles.chipSmallTextActive]}>
-                          {monthName.slice(0, 3)}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-                <TouchableOpacity
-                  style={[styles.chip, styles.chipPrimary, styles.annualEditorSave]}
-                  onPress={saveAnnualVisibility}
-                >
-                  <Text style={styles.chipTextStrong}>Beállítás mentése</Text>
-                </TouchableOpacity>
-              </View>
-            ) : null}
             <Text style={styles.detailsSubtitle}>Rögzített időszakok:</Text>
             <ScrollView contentContainerStyle={styles.detailsScroll}>
               {relatedTasks
@@ -6531,14 +6546,14 @@ async function syncShoppingNotification(items: ShoppingItem[], active: boolean) 
 async function scheduleTaskNotifications(task: Task): Promise<string[]> {
   // A globális paid csak egyszeri tételeknél jelent végleges lezárást.
   // Ismétlődőknél a következő előfordulásokhoz továbbra is kell ütemezés.
-  if (task.itemType === 'reminder' || (!task.recurrence && task.paid)) return [];
+  if (!task.recurrence && task.paid) return [];
   try {
     const permission = await Notifications.getPermissionsAsync();
     const finalPermission = permission.granted ? permission : await Notifications.requestPermissionsAsync();
     if (!finalPermission.granted) return [];
     if (Platform.OS === 'android') {
       await Notifications.setNotificationChannelAsync('payments', {
-        name: 'Fizetési emlékeztetők',
+        name: 'Tételek és emlékeztetők',
         importance: Notifications.AndroidImportance.DEFAULT,
       });
     }
@@ -6573,25 +6588,21 @@ async function scheduleTaskNotifications(task: Task): Promise<string[]> {
       guard += 1;
       if (!task.recurrence) break;
     }
-    const dueNotifications = occurrences.flatMap((dueDate) => [
-      { date: new Date(dueDate.getTime() - 7 * 86_400_000), title: 'Egy hét múlva esedékes' },
-      { date: dueDate, title: 'Ma esedékes' },
-    ]);
-
-    const annualVisibilityNotifications: Array<{ date: Date; title: string }> = [];
-    if (task.recurrence === 'éves') {
-      const visibleFromMonth = getAnnualVisibleFromMonth(task);
-      for (let targetYear = now.getFullYear(); targetYear <= now.getFullYear() + 1; targetYear += 1) {
-        if (isAnnualTaskPaidForYear(task, targetYear)) continue;
-        annualVisibilityNotifications.push({
-          date: new Date(targetYear, visibleFromMonth, 1, 9, 0, 0),
-          title: 'Éves kötelezettség újra aktuális',
-        });
-      }
-    }
+    const dueNotifications = occurrences.flatMap((dueDate) => {
+      const revealDate = getOccurrenceRevealDate(task, dueDate);
+      revealDate.setHours(9, 0, 0, 0);
+      const notificationDueDate = new Date(dueDate);
+      notificationDueDate.setHours(9, 0, 0, 0);
+      return [
+        { date: notificationDueDate, title: 'Ma esedékes' },
+        ...(revealDate.getTime() < notificationDueDate.getTime()
+          ? [{ date: revealDate, title: 'Újra aktuális' }]
+          : []),
+      ];
+    });
 
     const seenNotificationTimes = new Set<number>();
-    const notificationDates = [...dueNotifications, ...annualVisibilityNotifications]
+    const notificationDates = dueNotifications
       .filter((item) => item.date.getTime() > Date.now())
       .sort((a, b) => a.date.getTime() - b.date.getTime())
       .filter((item) => {
@@ -6617,7 +6628,7 @@ async function scheduleTaskNotifications(task: Task): Promise<string[]> {
     ));
     const rejectedCount = scheduleResults.filter((result) => result.status === 'rejected').length;
     if (rejectedCount > 0) {
-      console.warn(`${rejectedCount} fizetési értesítést nem sikerült ütemezni.`);
+      console.warn(`${rejectedCount} tételértesítést nem sikerült ütemezni.`);
     }
     return scheduleResults.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
   } catch (err) {
@@ -6972,6 +6983,17 @@ function normalizeTask(task: Task): Task {
   let paidByOccurrence = { ...ensureRecord<Record<string, boolean>>(task.paidByOccurrence) };
   let paidAmounts = { ...ensureRecord<Record<string, number>>(task.paidAmounts) };
   let paidAtByOccurrence = { ...ensureRecord<Record<string, string>>(task.paidAtByOccurrence) };
+  const normalizedPredictiveWindow = Number.isInteger(task.predictiveWindowDays) &&
+    Number(task.predictiveWindowDays) >= 0 && Number(task.predictiveWindowDays) <= 3650
+      ? Number(task.predictiveWindowDays)
+      : undefined;
+  const normalizedReappearanceMode: ReappearanceMode | undefined = task.recurrence
+    ? task.reappearanceMode === 'periodStart' || task.reappearanceMode === 'daysBeforeDue'
+      ? task.reappearanceMode
+      : normalizedPredictiveWindow !== undefined
+        ? 'daysBeforeDue'
+        : 'periodStart'
+    : undefined;
 
   // Régi mentésekben csak a sorozatszintű paid=true állhatott rendelkezésre.
   // Ezt az egyszeri és az ismétlődő tételeknél is konkrét előfordulássá
@@ -7042,6 +7064,13 @@ function normalizeTask(task: Task): Task {
     deletedOccurrences: ensureRecord<Record<string, boolean>>(task.deletedOccurrences),
     coverageType: task.coverageType ?? 'none',
     allocationMode: task.allocationMode ?? 'dueDateOnly',
+    reappearanceMode: normalizedReappearanceMode,
+    predictiveWindowDays:
+      normalizedReappearanceMode === 'daysBeforeDue'
+        ? (normalizedPredictiveWindow ?? defaultPredictiveWindowDays(task.recurrence))
+        : task.recurrence
+          ? undefined
+          : normalizedPredictiveWindow,
     annualVisibleFromMonth:
       task.recurrence === 'éves'
         ? normalizeAnnualVisibleFromMonth(task.annualVisibleFromMonth, task.annualDisplayMonths, task.dueMonth)
@@ -7176,6 +7205,7 @@ function normalizeImportedTask(raw: any): Task | null {
   if (
     (raw.itemType !== undefined && !['payment', 'reminder'].includes(raw.itemType)) ||
     (raw.recurrence !== undefined && !recurrenceValues.includes(raw.recurrence)) ||
+    (raw.reappearanceMode !== undefined && !['periodStart', 'daysBeforeDue'].includes(raw.reappearanceMode)) ||
     (raw.paymentType !== undefined && !paymentTypeValues.includes(raw.paymentType)) ||
     (raw.paid !== undefined && typeof raw.paid !== 'boolean') ||
     (raw.autoRenew !== undefined && typeof raw.autoRenew !== 'boolean') ||
@@ -7237,6 +7267,10 @@ function normalizeImportedTask(raw: any): Task | null {
     paidAtByOccurrence,
     deletedOccurrences,
     billingPeriodLabel: typeof raw.billingPeriodLabel === 'string' ? raw.billingPeriodLabel : undefined,
+    reappearanceMode:
+      raw.reappearanceMode === 'periodStart' || raw.reappearanceMode === 'daysBeforeDue'
+        ? raw.reappearanceMode
+        : undefined,
     predictiveWindowDays: Number.isInteger(raw.predictiveWindowDays) ? raw.predictiveWindowDays : undefined,
     annualVisibleFromMonth:
       raw.recurrence === 'éves'
@@ -7571,8 +7605,109 @@ function getAnnualVisibleFromMonth(task: Task): number {
   );
 }
 
+function getAnnualCalendarFirstVisibleMonth(task: Task, occurrenceYear: number): number {
+  if (task.reappearanceMode !== 'daysBeforeDue') {
+    return Math.min(getAnnualVisibleFromMonth(task), task.dueMonth);
+  }
+
+  const dueDate = new Date(
+    occurrenceYear,
+    task.dueMonth,
+    resolveOccurrenceDay(task, occurrenceYear, task.dueMonth)
+  );
+  const revealDate = getOccurrenceRevealDate(task, dueDate);
+  // Ha az előrejelzés már az előző évben elindul, az esedékesség évében
+  // januártól maradjon folyamatosan látható a rendezetlen tétel.
+  if (revealDate.getFullYear() < occurrenceYear) return 0;
+  return Math.min(revealDate.getMonth(), task.dueMonth);
+}
+
+function getAnnualCalendarOccurrenceYear(
+  task: Task,
+  calendarYear: number,
+  calendarMonth: number,
+  referenceDate: Date
+): number | null {
+  const calendarMonthIndex = calendarYear * 12 + calendarMonth;
+  const firstOccurrenceYear = task.dueYear ?? getTaskYear(task, referenceDate);
+  const firstOccurrenceIndex = firstOccurrenceYear * 12 + task.dueMonth;
+  const lastOccurrenceIndex = task.endDueMonth !== undefined
+    ? (task.endDueYear ?? firstOccurrenceYear) * 12 + task.endDueMonth
+    : Number.POSITIVE_INFINITY;
+
+  const occurrenceExists = (occurrenceYear: number) => {
+    const occurrenceIndex = occurrenceYear * 12 + task.dueMonth;
+    return occurrenceIndex >= firstOccurrenceIndex && occurrenceIndex <= lastOccurrenceIndex;
+  };
+  const occurrenceState = (occurrenceYear: number) => {
+    const key = getTaskOccurrenceKey(task, occurrenceYear, task.dueMonth);
+    return {
+      key,
+      paid: isOccurrencePaid(task, key, occurrenceYear, task.dueMonth),
+      deleted: isOccurrenceDeleted(task, key),
+    };
+  };
+
+  // Elsőként mindig az adott év saját (akár elmaradt) előfordulását tartjuk meg.
+  // Így a következő évi előrejelzés nem ír felül egy régebbi rendezetlen alkalmat.
+  if (occurrenceExists(calendarYear)) {
+    const current = occurrenceState(calendarYear);
+    if (!current.deleted) {
+      if (current.paid) {
+        if (calendarMonth === task.dueMonth) return calendarYear;
+      } else {
+        const dueDate = new Date(
+          calendarYear,
+          task.dueMonth,
+          resolveOccurrenceDay(task, calendarYear, task.dueMonth)
+        );
+        const revealDate = getOccurrenceRevealDate(task, dueDate);
+        const revealMonthIndex = revealDate.getFullYear() * 12 + revealDate.getMonth();
+        if (calendarMonthIndex >= revealMonthIndex) return calendarYear;
+      }
+    }
+  }
+
+  // Januári (vagy hosszabb előrejelzésű) éves tételeknél a következő évi
+  // előfordulás már az előző év naptárában aktuálissá válhat.
+  const nextOccurrenceYear = calendarYear + 1;
+  if (!occurrenceExists(nextOccurrenceYear)) return null;
+  const currentExists = occurrenceExists(calendarYear);
+  const currentState = currentExists ? occurrenceState(calendarYear) : null;
+  if (currentState && !currentState.paid && !currentState.deleted) return null;
+
+  const next = occurrenceState(nextOccurrenceYear);
+  if (next.paid || next.deleted) return null;
+  const nextDueDate = new Date(
+    nextOccurrenceYear,
+    task.dueMonth,
+    resolveOccurrenceDay(task, nextOccurrenceYear, task.dueMonth)
+  );
+  const nextRevealDate = getOccurrenceRevealDate(task, nextDueDate);
+  const nextRevealMonthIndex = nextRevealDate.getFullYear() * 12 + nextRevealDate.getMonth();
+  const nextDueMonthIndex = nextOccurrenceYear * 12 + task.dueMonth;
+  return calendarMonthIndex >= nextRevealMonthIndex && calendarMonthIndex < nextDueMonthIndex
+    ? nextOccurrenceYear
+    : null;
+}
+
 function formatAnnualVisibility(task: Task): string {
+  if (task.reappearanceMode === 'daysBeforeDue') {
+    return `${task.predictiveWindowDays ?? defaultPredictiveWindowDays(task.recurrence)} nappal az esedékesség előtt`;
+  }
   return `${monthFromLabels[getAnnualVisibleFromMonth(task)]} rendezésig`;
+}
+
+function formatTaskReappearance(task: Task): string {
+  if (!task.recurrence) return 'az esedékesség előtt';
+  if (task.reappearanceMode === 'daysBeforeDue') {
+    const days = task.predictiveWindowDays ?? defaultPredictiveWindowDays(task.recurrence);
+    return days === 0 ? 'az esedékesség napján' : `${days} nappal az esedékesség előtt`;
+  }
+  if (task.recurrence === 'napi') return 'az előfordulás napján';
+  if (task.recurrence === 'heti') return 'az esedékesség hetének hétfőjén';
+  if (task.recurrence === 'éves') return `${monthFromLabels[getAnnualVisibleFromMonth(task)]}`;
+  return 'az esedékességi hónap első napján';
 }
 
 function getAnnualPaymentInfo(task: Task, year: number): { paid: boolean; paidAt?: string } {
@@ -8253,6 +8388,7 @@ function runPaymentRecurrenceSelfTests(): Array<{ id: string; pass: boolean; det
     id: 'initial-paid-dot-test',
     title: 'Kezdetben fizetett',
     itemType: 'payment',
+    amount: 25000,
     dueMonth: 2,
     dueDay: 15,
     dueYear: 2026,
@@ -8343,6 +8479,86 @@ function runPaymentRecurrenceSelfTests(): Array<{ id: string; pass: boolean; det
     new Date(2026, 2, 20)
   );
 
+  const monthlyPeriodStartTask = normalizeTask({
+    id: 'monthly-period-start-test',
+    title: 'Havi időszakkezdés teszt',
+    itemType: 'payment',
+    amount: 10000,
+    dueMonth: 0,
+    dueDay: 15,
+    dueYear: 2026,
+    recurrence: 'havi',
+    reappearanceMode: 'periodStart',
+    paid: false,
+    paidByMonth: { '2026-01': true },
+    paidByOccurrence: { '2026-01-15': true },
+    paidAmounts: { '2026-01-15': 10000 },
+    paidAtByOccurrence: { '2026-01-15': '2026-01-12T10:00:00.000Z' },
+    deletedOccurrences: {},
+  });
+  const monthlyBeforePeriodStart = getTaskActivityStatus(monthlyPeriodStartTask, new Date(2026, 0, 31));
+  const monthlyAtPeriodStart = getTaskActivityStatus(monthlyPeriodStartTask, new Date(2026, 1, 1));
+  const monthlyDaysBeforeTask = normalizeTask({
+    ...monthlyPeriodStartTask,
+    id: 'monthly-days-before-test',
+    reappearanceMode: 'daysBeforeDue',
+    predictiveWindowDays: 7,
+  });
+  const monthlyBeforeLeadWindow = getTaskActivityStatus(monthlyDaysBeforeTask, new Date(2026, 1, 7));
+  const monthlyAtLeadWindow = getTaskActivityStatus(monthlyDaysBeforeTask, new Date(2026, 1, 8));
+  const quarterlyPeriodStartTask = normalizeTask({
+    id: 'quarterly-period-start-test',
+    title: 'Negyedéves időszakkezdés teszt',
+    itemType: 'payment',
+    amount: 30000,
+    dueMonth: 1,
+    dueDay: 10,
+    dueYear: 2026,
+    recurrence: 'negyedéves',
+    reappearanceMode: 'periodStart',
+    paid: false,
+    paidByMonth: { '2026-02': true },
+    paidByOccurrence: { '2026-02-10': true },
+    paidAmounts: { '2026-02-10': 30000 },
+    paidAtByOccurrence: { '2026-02-10': '2026-02-05T10:00:00.000Z' },
+    deletedOccurrences: {},
+  });
+  const quarterlyBeforePeriodStart = getTaskActivityStatus(quarterlyPeriodStartTask, new Date(2026, 3, 30));
+  const quarterlyAtPeriodStart = getTaskActivityStatus(quarterlyPeriodStartTask, new Date(2026, 4, 1));
+  const annualDaysBeforeTask = normalizeTask({
+    ...annualTask,
+    id: 'annual-days-before-test',
+    reappearanceMode: 'daysBeforeDue',
+    predictiveWindowDays: 30,
+  });
+  const annualBeforeLeadWindow = getTaskActivityStatus(annualDaysBeforeTask, new Date(2027, 1, 12));
+  const annualAtLeadWindow = getTaskActivityStatus(annualDaysBeforeTask, new Date(2027, 1, 13));
+  const annualCalendarFirstVisibleMonth = getAnnualCalendarFirstVisibleMonth(annualDaysBeforeTask, 2027);
+  const januaryAnnualDaysBeforeTask = normalizeTask({
+    ...annualDaysBeforeTask,
+    id: 'annual-cross-year-calendar-test',
+    dueMonth: 0,
+    dueDay: 15,
+    dueYear: 2027,
+    paidByMonth: {},
+    paidByOccurrence: {},
+    paidAmounts: {},
+    paidAtByOccurrence: {},
+  });
+  const crossYearCalendarOccurrence = getAnnualCalendarOccurrenceYear(
+    januaryAnnualDaysBeforeTask,
+    2026,
+    11,
+    new Date(2026, 7, 23)
+  );
+  const reopenedMonthlyPeriod = toggleTaskPaidOccurrence(monthlyPeriodStartTask, 2026, 0);
+  const legacyPredictiveTask = normalizeTask({
+    ...monthlyPeriodStartTask,
+    id: 'legacy-predictive-migration-test',
+    reappearanceMode: undefined,
+    predictiveWindowDays: 5,
+  });
+
   return [
     {
       id: 'L_annualVisibleFromJanuaryPersistsIntoFebruary',
@@ -8407,6 +8623,69 @@ function runPaymentRecurrenceSelfTests(): Array<{ id: string; pass: boolean; det
         oldArrearsReference?.getMonth() === 0 &&
         oldArrearsReference?.getDate() === 10,
     },
+    {
+      id: 'T_monthlyPeriodStartBoundary',
+      pass: monthlyBeforePeriodStart === 'background' && monthlyAtPeriodStart === 'upcoming',
+      details: JSON.stringify({ monthlyBeforePeriodStart, monthlyAtPeriodStart }),
+    },
+    {
+      id: 'U_monthlyDaysBeforeBoundary',
+      pass: monthlyBeforeLeadWindow === 'background' && monthlyAtLeadWindow === 'upcoming',
+      details: JSON.stringify({ monthlyBeforeLeadWindow, monthlyAtLeadWindow }),
+    },
+    {
+      id: 'V_quarterlyPeriodStartBoundary',
+      pass: quarterlyBeforePeriodStart === 'background' && quarterlyAtPeriodStart === 'upcoming',
+      details: JSON.stringify({ quarterlyBeforePeriodStart, quarterlyAtPeriodStart }),
+    },
+    {
+      id: 'W_annualDaysBeforeIgnoresVisibleMonth',
+      pass:
+        annualBeforeLeadWindow === 'background' &&
+        annualAtLeadWindow === 'upcoming' &&
+        annualCalendarFirstVisibleMonth === 1,
+      details: JSON.stringify({
+        annualBeforeLeadWindow,
+        annualAtLeadWindow,
+        annualCalendarFirstVisibleMonth,
+      }),
+    },
+    {
+      id: 'X_recurringUndoRemovesSettlementDetails',
+      pass:
+        !isOccurrencePaid(reopenedMonthlyPeriod, '2026-01-15', 2026, 0) &&
+        reopenedMonthlyPeriod.paidAmounts?.['2026-01-15'] === undefined &&
+        reopenedMonthlyPeriod.paidAtByOccurrence?.['2026-01-15'] === undefined &&
+        getTaskActivityStatus(reopenedMonthlyPeriod, new Date(2026, 0, 20)) === 'late',
+    },
+    {
+      id: 'W2_annualLeadWindowCanStartInPreviousCalendarYear',
+      pass: crossYearCalendarOccurrence === 2027,
+      details: JSON.stringify({ crossYearCalendarOccurrence }),
+    },
+    {
+      id: 'Y_legacyPredictiveWindowMigratesToDaysBeforeDue',
+      pass:
+        legacyPredictiveTask.reappearanceMode === 'daysBeforeDue' &&
+        legacyPredictiveTask.predictiveWindowDays === 5,
+    },
+    {
+      id: 'Z_calendarVisibilityOnlyChangesSettledOccurrences',
+      pass:
+        getCalendarOccurrencePresentation(false, 'hideUntilNext') === 'normal' &&
+        getCalendarOccurrencePresentation(true, 'hideUntilNext') === 'hidden' &&
+        getCalendarOccurrencePresentation(true, 'dimInCalendar') === 'dimmed' &&
+        getCalendarOccurrencePresentation(true, 'alwaysShow') === 'normal',
+    },
+    {
+      id: 'Z2_onlyCurrentStatusesAppearInActiveList',
+      pass:
+        isTaskVisibleInActiveList('late') &&
+        isTaskVisibleInActiveList('active') &&
+        isTaskVisibleInActiveList('upcoming') &&
+        !isTaskVisibleInActiveList('background') &&
+        !isTaskVisibleInActiveList('settled'),
+    },
   ];
 }
 
@@ -8435,6 +8714,40 @@ function defaultPredictiveWindowDays(recurrence?: Task['recurrence']): number {
   };
   if (!recurrence) return 7;
   return map[recurrence] ?? 7;
+}
+
+function getOccurrenceRevealDate(task: Task, occurrenceDate: Date): Date {
+  const occurrenceDay = toDateOnly(occurrenceDate);
+
+  if (!task.recurrence) {
+    const revealDate = new Date(occurrenceDay);
+    revealDate.setDate(
+      revealDate.getDate() - (task.predictiveWindowDays ?? defaultPredictiveWindowDays())
+    );
+    return revealDate;
+  }
+
+  const mode = task.reappearanceMode ??
+    (task.predictiveWindowDays !== undefined ? 'daysBeforeDue' : 'periodStart');
+  if (mode === 'daysBeforeDue') {
+    const revealDate = new Date(occurrenceDay);
+    revealDate.setDate(
+      revealDate.getDate() - (task.predictiveWindowDays ?? defaultPredictiveWindowDays(task.recurrence))
+    );
+    return revealDate;
+  }
+
+  if (task.recurrence === 'napi') return occurrenceDay;
+  if (task.recurrence === 'heti') {
+    const monday = new Date(occurrenceDay);
+    const daysSinceMonday = (monday.getDay() + 6) % 7;
+    monday.setDate(monday.getDate() - daysSinceMonday);
+    return monday;
+  }
+  if (task.recurrence === 'éves') {
+    return new Date(occurrenceDay.getFullYear(), getAnnualVisibleFromMonth(task), 1);
+  }
+  return new Date(occurrenceDay.getFullYear(), occurrenceDay.getMonth(), 1);
 }
 
 function getOccurrenceActivityStatus(task: Task, occurrenceDate: Date, today: Date): ActivityStatus | null {
@@ -8470,14 +8783,7 @@ function getOccurrenceActivityStatus(task: Task, occurrenceDate: Date, today: Da
   if (diffDays < 0) return 'late';
   if (diffDays === 0) return 'active';
 
-  // Éves adóknál/kötelezettségeknél a kezdő hónaptól rendezésig
-  // folyamatosan előtérben marad az adott évi előfordulás.
-  if (task.recurrence === 'éves' && occurrenceDay.getFullYear() === todayDay.getFullYear()) {
-    if (todayDay.getMonth() >= getAnnualVisibleFromMonth(task)) return 'upcoming';
-  }
-
-  const predictiveWindow = task.predictiveWindowDays ?? defaultPredictiveWindowDays(task.recurrence);
-  if (diffDays <= predictiveWindow) return 'upcoming';
+  if (todayDay.getTime() >= getOccurrenceRevealDate(task, occurrenceDay).getTime()) return 'upcoming';
 
   return 'background';
 }
@@ -8612,6 +8918,20 @@ function getTaskActivitySnapshot(task: Task, today: Date): {
 
 function getTaskActivityStatus(task: Task, today: Date): ActivityStatus | null {
   return getTaskActivitySnapshot(task, today)?.activityStatus ?? null;
+}
+
+function isTaskVisibleInActiveList(status: ActivityStatus): boolean {
+  return status === 'late' || status === 'active' || status === 'upcoming';
+}
+
+function getCalendarOccurrencePresentation(
+  isSettledOccurrence: boolean,
+  mode: VisibilityModeAfterPaid
+): 'hidden' | 'dimmed' | 'normal' {
+  if (!isSettledOccurrence) return 'normal';
+  if (mode === 'hideUntilNext') return 'hidden';
+  if (mode === 'dimInCalendar') return 'dimmed';
+  return 'normal';
 }
 
 function activityStatusLabel(status: ActivityStatus): string {
@@ -8947,6 +9267,36 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 12,
   },
+  reappearancePanel: {
+    borderWidth: 1,
+    borderColor: 'rgba(125, 211, 252, 0.22)',
+    backgroundColor: 'rgba(125, 211, 252, 0.055)',
+    borderRadius: 15,
+    paddingHorizontal: 13,
+    paddingBottom: 12,
+  },
+  reappearanceDaysRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 4,
+  },
+  reappearanceDaysInput: {
+    flex: 0,
+    width: 76,
+    minWidth: 76,
+    textAlign: 'center',
+  },
+  reappearanceDaysLabel: {
+    flex: 1,
+    color: colors.subtle,
+    fontSize: 13,
+    lineHeight: 18,
+    fontFamily: 'SpaceGrotesk_500Medium',
+  },
+  reappearanceSubLabel: {
+    marginTop: 13,
+  },
   actionsRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -8995,6 +9345,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginTop: 6,
+  },
+  horizontalChipRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 6,
+    paddingRight: 8,
   },
   chipRowWrap: {
     flexDirection: 'row',
@@ -9071,6 +9428,53 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
     fontFamily: 'SpaceGrotesk_400Regular',
+  },
+  undoBanner: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(74, 222, 128, 0.25)',
+    backgroundColor: 'rgba(74, 222, 128, 0.065)',
+  },
+  undoBannerCopy: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 170,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  undoBannerText: {
+    flex: 1,
+    color: colors.subtle,
+    fontSize: 12,
+    lineHeight: 17,
+    fontFamily: 'SpaceGrotesk_500Medium',
+  },
+  undoBannerButton: {
+    minHeight: 36,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(125, 211, 252, 0.35)',
+    backgroundColor: 'rgba(125, 211, 252, 0.09)',
+  },
+  undoBannerButtonText: {
+    color: colors.accent2,
+    fontSize: 12,
+    fontFamily: 'SpaceGrotesk_600SemiBold',
   },
   dashboardRow: {
     flexDirection: 'row',
@@ -10330,6 +10734,41 @@ const styles = StyleSheet.create({
     gap: 10,
     marginBottom: 8,
   },
+  calendarTaskCard: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    gap: 9,
+  },
+  calendarCardMainRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 11,
+  },
+  calendarCardTitleRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  calendarCardActions: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    flexWrap: 'wrap',
+    gap: 7,
+    paddingTop: 7,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(148, 163, 184, 0.12)',
+  },
+  calendarCardActionButton: {
+    minHeight: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
   shoppingCalendarGroup: {
     marginTop: 4,
     marginBottom: 8,
@@ -10403,12 +10842,18 @@ const styles = StyleSheet.create({
   },
   calendarCardContent: {
     flex: 1,
+    minWidth: 0,
     gap: 2,
   },
   calendarCardTitle: {
     color: colors.text,
     fontSize: 15,
+    lineHeight: 20,
     fontFamily: 'SpaceGrotesk_600SemiBold',
+  },
+  calendarTaskCardTitle: {
+    flex: 1,
+    minWidth: 0,
   },
   calendarCardTitlePaid: {
     textDecorationLine: 'line-through',
@@ -10434,6 +10879,8 @@ const styles = StyleSheet.create({
     height: 12,
     borderRadius: 6,
     backgroundColor: 'rgba(148,163,184,0.4)',
+    marginTop: 4,
+    flexShrink: 0,
   },
   calendarDotPaid: {
     backgroundColor: colors.success,
@@ -10783,18 +11230,6 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingBottom: 8,
   },
-  annualEditorCard: {
-    marginTop: 8,
-    padding: 14,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(94, 234, 212, 0.28)',
-    backgroundColor: 'rgba(94, 234, 212, 0.07)',
-  },
-  annualEditorSave: {
-    alignSelf: 'flex-start',
-    marginTop: 4,
-  },
   periodDivider: {
     height: 1,
     backgroundColor: 'rgba(255,255,255,0.1)',
@@ -10854,7 +11289,6 @@ const styles = StyleSheet.create({
     fontFamily: 'SpaceGrotesk_600SemiBold',
   },
   calendarCardExpanded: {
-    marginLeft: 12,
     borderLeftWidth: 3,
     borderLeftColor: colors.accent,
   },
