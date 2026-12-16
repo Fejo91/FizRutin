@@ -6,6 +6,15 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Notifications from 'expo-notifications';
+import { createStorage } from './src/home/storage';
+import { createLedgerStorage, readLedgerStorage } from './src/home/persistLedger';
+import { dayKey, type AssetDates, type ShoppingCategory, type Expense, type ShoppingItem } from './src/home/types';
+import { changeStock, changeDeadline, emptyHome, validateHome, type Home, type Ledger } from './src/home/ledger';
+import { clearCompleted, completeShopping, deleteShopping, parseQuantity, resizeShopping, syncShoppingDetails, undoShopping, type StockData } from './src/home/stock';
+import HomeScreen, { DeadlineRow, HomeShortcut, type HomeRoute } from './src/home/HomeScreen';
+import { homeNotificationTarget } from './src/home/alerts';
+import { useHomeNotifications } from './src/home/useHomeNotifications';
+import type { DeadlineBook } from './src/home/deadlines';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   buildPaymentSummary,
@@ -99,34 +108,7 @@ type ParsedBackupPayload = {
   settings: AppSettings;
   expenses?: Expense[];
   shoppingList?: ShoppingItem[];
-};
-
-type Expense = {
-  id: string;
-  merchant: string;
-  amount: number;
-  purchasedAt: string; // YYYY-MM-DD
-  category: 'élelmiszer' | 'háztartás' | 'közlekedés' | 'egészség' | 'szórakozás' | 'egyéb';
-  note?: string;
-  source: 'manual' | 'qr' | 'ocr';
-  receiptCode?: string;
-  shoppingPurchaseGroupId?: string; // Kapcsolt listás vásárlás; a dupla elszámolást akadályozza meg
-};
-
-type ShoppingCategory = 'élelmiszer' | 'háztartás' | 'gyógyszertár' | 'egyéb';
-
-type ShoppingItem = {
-  id: string;
-  title: string;
-  quantity?: string;
-  note?: string;
-  category: ShoppingCategory;
-  amount?: number; // A listaelem teljes ára, nem egységár
-  completed: boolean;
-  createdAt: string;
-  completedAt?: string;
-  purchasedOn?: string; // YYYY-MM-DD, a naptár és a statisztika stabil helyi dátuma
-  purchaseGroupId?: string; // Együtt jóváhagyott tételek közös gyűjtője
+  home: Home;
 };
 
 type ShoppingPurchaseGroup = {
@@ -144,21 +126,16 @@ type ShoppingNotificationAvailability =
   | 'channelDisabled'
   | 'unsupported';
 
-type ImportStorageJournal = {
-  version: 1;
-  originals: Array<[string, string | null]>;
-};
+const appStorage = createStorage(AsyncStorage);
+const { multiSet: persistImportTransaction, recoverPendingImportTransaction } = appStorage;
+const ledgerStorage = createLedgerStorage(persistImportTransaction);
 
 const Tab = createBottomTabNavigator();
 const STORAGE_KEY = '@fizrutin/tasks';
 const SETTINGS_STORAGE_KEY = '@fizrutin/settings';
-const EXPENSES_STORAGE_KEY = '@fizrutin/expenses';
-const SHOPPING_STORAGE_KEY = '@fizrutin/shopping-list';
-const SHOPPING_ACTIVE_STORAGE_KEY = '@fizrutin/shopping-active';
 const SHOPPING_NOTIFICATION_ID_KEY = '@fizrutin/shopping-notification-id';
 const TASK_NOTIFICATION_SCHEMA_STORAGE_KEY = '@fizrutin/task-notification-schema';
 const TASK_NOTIFICATION_SCHEMA_VERSION = 'reappearance-rules-v3';
-const IMPORT_TRANSACTION_STORAGE_KEY = '@fizrutin/import-transaction';
 const LAST_EXPORT_AT_STORAGE_KEY = '@fizrutin/last-export-at';
 const MAX_IMPORT_TEXT_LENGTH = 20_000_000;
 const AUTOMATIC_BACKUP_CURRENT_FILE = 'fizrutin-automatikus-mentes.json';
@@ -228,6 +205,7 @@ let shoppingNotificationRevision = 0;
 let taskNotificationSyncQueue: Promise<void> = Promise.resolve();
 const taskNotificationRevisions = new Map<string, number>();
 let appStorageWriteQueue: Promise<void> = Promise.resolve();
+let automaticBackupQueue: Promise<string | null> = Promise.resolve(null);
 let cachedBudapestDateFormatter: Intl.DateTimeFormat | undefined;
 let cachedHungarianNumberFormatter: Intl.NumberFormat | undefined;
 
@@ -311,52 +289,9 @@ const queuePaymentSummarySync = createPaymentSummarySync({
   },
 });
 
-function isImportStorageJournal(value: unknown): value is ImportStorageJournal {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const candidate = value as Partial<ImportStorageJournal>;
-  return candidate.version === 1 && Array.isArray(candidate.originals) && candidate.originals.every((entry) =>
-    Array.isArray(entry) &&
-    entry.length === 2 &&
-    typeof entry[0] === 'string' &&
-    (typeof entry[1] === 'string' || entry[1] === null)
-  );
-}
-
-async function restoreStorageSnapshot(originals: Array<[string, string | null]>) {
-  const values = originals.filter((entry): entry is [string, string] => entry[1] !== null);
-  const missingKeys = originals.filter((entry) => entry[1] === null).map(([key]) => key);
-  if (values.length > 0) await AsyncStorage.multiSet(values);
-  if (missingKeys.length > 0) await AsyncStorage.multiRemove(missingKeys);
-}
-
-async function recoverPendingImportTransaction() {
-  const rawJournal = await AsyncStorage.getItem(IMPORT_TRANSACTION_STORAGE_KEY);
-  if (!rawJournal) return;
-  const parsed: unknown = JSON.parse(rawJournal);
-  if (!isImportStorageJournal(parsed)) {
-    throw new Error('A félbemaradt import helyreállítási adata sérült.');
-  }
-  await restoreStorageSnapshot(parsed.originals);
-  await AsyncStorage.removeItem(IMPORT_TRANSACTION_STORAGE_KEY);
-}
-
-async function persistImportTransaction(entries: Array<[string, string]>) {
-  const originals = (await AsyncStorage.multiGet(entries.map(([key]) => key)))
-    .map(([key, value]) => [key, value] as [string, string | null]);
-  const journal: ImportStorageJournal = { version: 1, originals };
-  await AsyncStorage.setItem(IMPORT_TRANSACTION_STORAGE_KEY, JSON.stringify(journal));
-  try {
-    await AsyncStorage.multiSet(entries);
-    await AsyncStorage.removeItem(IMPORT_TRANSACTION_STORAGE_KEY);
-  } catch (error) {
-    try {
-      await restoreStorageSnapshot(originals);
-      await AsyncStorage.removeItem(IMPORT_TRANSACTION_STORAGE_KEY);
-    } catch (rollbackError) {
-      console.warn('Az import visszaállítása sem sikerült', rollbackError);
-    }
-    throw error;
-  }
+function showMessage(title: string, message: string) {
+  if (Platform.OS === 'web') window.alert(title + '\n' + message);
+  else Alert.alert(title, message);
 }
 
 function hasDuplicateIds(items: Array<{ id: string }>) {
@@ -393,10 +328,12 @@ function createBackupPayload(
   tasks: Task[],
   expenses: Expense[],
   shoppingList: ShoppingItem[],
-  settings: AppSettings
+  settings: AppSettings,
+  home: Home
 ) {
   return {
-    version: 9 as const,
+    version: 10 as const,
+    home,
     exportedAt: new Date().toISOString(),
     settings,
     tasks: tasks.map(({ notificationIds: _notificationIds, ...task }) => task),
@@ -419,7 +356,9 @@ async function writeAutomaticDeviceBackup(payload: ReturnType<typeof createBacku
   const uris = getAutomaticBackupUris();
   if (!uris) return null;
 
-  await FileSystem.writeAsStringAsync(uris.temporary, JSON.stringify(payload), {
+  const raw = JSON.stringify(payload);
+  if (raw.length > MAX_IMPORT_TEXT_LENGTH) throw new Error('A biztonsági mentés túl nagy.');
+  await FileSystem.writeAsStringAsync(uris.temporary, raw, {
     encoding: FileSystem.EncodingType.UTF8,
   });
 
@@ -432,7 +371,7 @@ async function writeAutomaticDeviceBackup(payload: ReturnType<typeof createBacku
   return uris.current;
 }
 
-async function readAutomaticDeviceBackup(): Promise<unknown | null> {
+async function readAutomaticDeviceBackup(current: Ledger): Promise<unknown | null> {
   const uris = getAutomaticBackupUris();
   if (!uris) return null;
 
@@ -444,12 +383,200 @@ async function readAutomaticDeviceBackup(): Promise<unknown | null> {
         encoding: FileSystem.EncodingType.UTF8,
       });
       if (raw.length > MAX_IMPORT_TEXT_LENGTH) continue;
-      return JSON.parse(raw);
+      const payload = JSON.parse(raw);
+      // Szintaktikailag helyes, de sérült állomány helyett próbáljuk az előzőt.
+      if (!Number.isInteger(payload?.version) || payload.version < 5) continue;
+      parseBackup(payload, {visibilityModeAfterPaid:'hideUntilNext'}, current);
+      return payload;
     } catch (err) {
       console.warn('Automatikus mentés olvasási hiba', err);
     }
   }
   return null;
+}
+
+function normalizeImportedSettings(settings?: AppSettings): AppSettings {
+  return {
+    visibilityModeAfterPaid:
+      settings?.visibilityModeAfterPaid === 'hideUntilNext' ||
+      settings?.visibilityModeAfterPaid === 'alwaysShow' ||
+      settings?.visibilityModeAfterPaid === 'dimInCalendar'
+        ? settings.visibilityModeAfterPaid
+        : 'dimInCalendar',
+    // Ez csak átmeneti UI-állapot, import után is összecsukva induljon.
+    showBackgroundSectionExpanded: false,
+    statisticsBasis:
+      settings?.statisticsBasis === 'coveragePeriod' || settings?.statisticsBasis === 'dueDate'
+        ? settings.statisticsBasis
+        : 'dueDate',
+    shoppingActive: typeof settings?.shoppingActive === 'boolean' ? settings.shoppingActive : true,
+    paymentSummaryEnabled: typeof settings?.paymentSummaryEnabled === 'boolean'
+      ? settings.paymentSummaryEnabled : true,
+  };
+}
+
+function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: Ledger): ParsedBackupPayload {
+  const {expenses, shopping: shoppingItems} = current;
+  const parsedPayload = payload as any;
+  const rejectImport = (message: string): never => {throw new Error(message);};
+  if (
+    !Array.isArray(parsedPayload) &&
+    (!parsedPayload || typeof parsedPayload !== 'object')
+  ) {
+    return rejectImport('Az importált adat formátuma érvénytelen.');
+  }
+
+  const rawVersion = Array.isArray(parsedPayload) ? undefined : parsedPayload.version;
+  if (
+    rawVersion !== undefined &&
+    (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 10)
+  ) {
+    return rejectImport(
+      Number.isInteger(rawVersion) && rawVersion > 10
+        ? 'A mentés az app egy újabb, még nem támogatott verziójából származik.'
+        : 'A mentés verziószáma érvénytelen.'
+    );
+  }
+
+  const isCompleteBackupVersion = [5, 6, 7, 8, 9, 10].includes(rawVersion);
+  if (isCompleteBackupVersion) {
+    if (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings)) {
+      return rejectImport(`A ${rawVersion}-os verziójú mentésből hiányoznak az érvényes beállítások.`);
+    }
+    if (!Array.isArray(parsedPayload.expenses) || !Array.isArray(parsedPayload.shoppingList)) {
+      return rejectImport(`A ${rawVersion}-os verziójú mentés nem tartalmaz teljes költés- és bevásárlólista-adatot.`);
+    }
+  }
+
+  const imported = Array.isArray(parsedPayload) ? parsedPayload : parsedPayload.tasks;
+
+  if (!Array.isArray(imported)) {
+    return rejectImport('Az importált adat nem tartalmaz érvényes tétellistát.');
+  }
+
+  if (rawVersion === 10) {
+    const badId = (v: any) => typeof v?.id !== 'string' || !v.id.trim() || v.id !== v.id.trim();
+    if (imported.some(badId) || parsedPayload.expenses.some(badId) || parsedPayload.shoppingList.some(badId)) {
+      return rejectImport('Hiányzó vagy hibás azonosító.');
+    }
+    if (parsedPayload.shoppingList.some((v: any) => typeof v.completed !== 'boolean' ||
+        (v.completed ? (!v.purchaseGroupId || !v.purchasedOn) : v.purchaseGroupId || v.completedAt || v.purchasedOn))) {
+      return rejectImport('Hibás vásárlási állapot vagy hiányzó gyűjtő.');
+    }
+    const roots = new Set(imported.filter((t: any) => t.parentTaskId === undefined).map((t:any) => t.id));
+    if (imported.some((t: any) => t.parentTaskId !== undefined && !roots.has(t.parentTaskId))) {
+      return rejectImport('Egy ismétlődő tétel szülője nem található.');
+    }
+  } else if (parsedPayload.home !== undefined) {
+    return rejectImport('Az Otthon adatokat csak 10-es verziójú mentésből lehet beolvasni.');
+  }
+  const taskCandidates = imported.map((item) => normalizeImportedTask(item));
+  if (taskCandidates.some((item) => item === null)) {
+    return rejectImport('A mentés legalább egy sérült vagy érvénytelen tételt tartalmaz; semmit sem importáltunk.');
+  }
+  const normalized = taskCandidates as Task[];
+  if (hasDuplicateIds(normalized)) {
+    return rejectImport('A mentésben ismétlődő tételazonosító található; semmit sem importáltunk.');
+  }
+
+  if (
+    !Array.isArray(parsedPayload) &&
+    parsedPayload.settings !== undefined &&
+    (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings))
+  ) {
+    return rejectImport('A mentés beállításai érvénytelenek.');
+  }
+
+  const rawSettings = !Array.isArray(parsedPayload) ? parsedPayload.settings : undefined;
+  if (rawSettings) {
+    if (
+      (rawSettings.visibilityModeAfterPaid !== undefined &&
+        !['hideUntilNext', 'dimInCalendar', 'alwaysShow'].includes(rawSettings.visibilityModeAfterPaid)) ||
+      (rawSettings.showBackgroundSectionExpanded !== undefined &&
+        typeof rawSettings.showBackgroundSectionExpanded !== 'boolean') ||
+      (rawSettings.statisticsBasis !== undefined &&
+        !['coveragePeriod', 'dueDate'].includes(rawSettings.statisticsBasis)) ||
+      (rawSettings.paymentSummaryEnabled !== undefined && typeof rawSettings.paymentSummaryEnabled !== 'boolean') ||
+      (rawSettings.shoppingActive !== undefined && typeof rawSettings.shoppingActive !== 'boolean')
+    ) {
+      return rejectImport('A mentés legalább egy ismeretlen beállításértéket tartalmaz.');
+    }
+    if (isCompleteBackupVersion && (
+      rawSettings.visibilityModeAfterPaid === undefined ||
+      rawSettings.showBackgroundSectionExpanded === undefined ||
+      rawSettings.statisticsBasis === undefined ||
+      rawSettings.shoppingActive === undefined
+    )) {
+      return rejectImport(`A ${rawVersion}-os verziójú mentés beállításai hiányosak.`);
+    }
+  }
+
+  const settings = normalizeImportedSettings({
+    ...fallbackSettings,
+    ...(!Array.isArray(parsedPayload) && parsedPayload.settings !== undefined
+      ? parsedPayload.settings
+      : {}),
+  });
+
+  let importedExpenses: Expense[] | undefined;
+  if (!Array.isArray(parsedPayload) && parsedPayload.expenses !== undefined) {
+    if (!Array.isArray(parsedPayload.expenses)) {
+      return rejectImport('A mentés költéslistájának formátuma érvénytelen.');
+    }
+    const candidates = parsedPayload.expenses.map((item: unknown) => normalizeImportedExpense(item));
+    if (candidates.some((item: Expense | null) => item === null)) {
+      return rejectImport('A mentés legalább egy sérült költést tartalmaz; semmit sem importáltunk.');
+    }
+    importedExpenses = candidates as Expense[];
+    if (hasDuplicateIds(importedExpenses)) {
+      return rejectImport('A mentésben ismétlődő költésazonosító található; semmit sem importáltunk.');
+    }
+    if (hasDuplicateShoppingPurchaseGroupLinks(importedExpenses)) {
+      return rejectImport('A mentés ugyanahhoz a bevásárláshoz több költést kapcsol; semmit sem importáltunk.');
+    }
+  }
+
+  let importedShoppingList: ShoppingItem[] | undefined;
+  if (!Array.isArray(parsedPayload) && parsedPayload.shoppingList !== undefined) {
+    if (!Array.isArray(parsedPayload.shoppingList)) {
+      return rejectImport('A mentés bevásárlólistájának formátuma érvénytelen.');
+    }
+    const candidates = parsedPayload.shoppingList.map((item: unknown) => normalizeShoppingItem(item));
+    if (candidates.some((item: ShoppingItem | null) => item === null)) {
+      return rejectImport('A mentés legalább egy sérült listaelemet tartalmaz; semmit sem importáltunk.');
+    }
+    importedShoppingList = candidates as ShoppingItem[];
+    if (hasDuplicateIds(importedShoppingList)) {
+      return rejectImport('A mentésben ismétlődő listaelem-azonosító található; semmit sem importáltunk.');
+    }
+    if (hasConflictingShoppingPurchaseGroupDates(importedShoppingList)) {
+      return rejectImport('A mentés egyik bevásárlási gyűjtője több dátumot tartalmaz; semmit sem importáltunk.');
+    }
+  }
+
+  const effectiveExpenses = importedExpenses ?? expenses;
+  const effectiveShoppingList = importedShoppingList ?? shoppingItems;
+  const effectiveGroups = buildShoppingPurchaseGroups(effectiveShoppingList);
+  const effectiveGroupsById = new Map(effectiveGroups.map((group) => [group.id, group] as const));
+  const hasMismatchedLinkedDate = effectiveExpenses.some((expense) => {
+    if (!expense.shoppingPurchaseGroupId) return false;
+    const linkedGroup = effectiveGroupsById.get(expense.shoppingPurchaseGroupId);
+    return linkedGroup ? linkedGroup.purchasedOn !== expense.purchasedAt : rawVersion === 10;
+  });
+  if (hasMismatchedLinkedDate) {
+    return rejectImport('A mentésben egy kapcsolt nyugta és bevásárlási gyűjtő dátuma eltér; semmit sem importáltunk.');
+  }
+
+  const sourceHome = rawVersion === 10 ? parsedPayload.home : isCompleteBackupVersion ? emptyHome() : current.home;
+  const home = validateHome(sourceHome, effectiveShoppingList, effectiveExpenses);
+  return {
+    home,
+    tasks: normalized,
+    settings,
+    expenses: importedExpenses,
+    shoppingList: importedShoppingList,
+  };
+
 }
 
 function App() {
@@ -458,10 +585,35 @@ function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
-  const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [shoppingItems, setShoppingItems] = useState<ShoppingItem[]>([]);
+  const [ledger, setLedger] = useState<Ledger>(() => ({expenses: [], shopping: [], home: emptyHome()}));
+  const {expenses, shopping: shoppingItems, home} = ledger;
+  const ledgerRef = useRef(ledger);
   const shoppingItemsRef = useRef(shoppingItems);
-  shoppingItemsRef.current = shoppingItems;
+  const replaceLedger = useCallback((next: Ledger) => {
+    ledgerRef.current = next;
+    shoppingItemsRef.current = next.shopping;
+    setLedger(next);
+  }, []);
+  const setExpenses = useCallback((update: (items: Expense[]) => Expense[]) => {
+    const current = ledgerRef.current;
+    replaceLedger({...current, expenses: update(current.expenses)});
+  }, [replaceLedger]);
+  const applyStock = useCallback((change: (data: StockData) => StockData, dates?: AssetDates) => {
+    replaceLedger(changeStock(ledgerRef.current, change, dates));
+    return true;
+  }, [replaceLedger]);
+  const applyShopping = useCallback((change: (data: StockData) => StockData) => {
+    try {
+      return applyStock(change);
+    } catch (error) {
+      showMessage('Sikertelen művelet', error instanceof Error ? error.message : 'Ellenőrizd a készletet.');
+      return false;
+    }
+  }, [applyStock]);
+  const applyDeadline = useCallback((change: (book: DeadlineBook) => DeadlineBook) => {
+    replaceLedger(changeDeadline(ledgerRef.current, change));
+    return true;
+  }, [replaceLedger]);
   const [shoppingActive, setShoppingActive] = useState(true);
   const shoppingActiveRef = useRef(shoppingActive);
   shoppingActiveRef.current = shoppingActive;
@@ -510,7 +662,7 @@ function App() {
   const [allocationMode, setAllocationMode] = useState<Task['allocationMode']>('dueDateOnly');
   const scrollViewTeendokRef = useRef<ScrollView>(null);
   const scrollViewCalendarRef = useRef<ScrollView>(null);
-  const pendingNotificationNavigationRef = useRef<'Lista' | 'Teendők' | null>(null);
+  const pendingNotificationNavigationRef = useRef<'Lista' | 'Teendők' | 'Otthon' | null>(null);
   const taskNotificationMigrationStartedRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [lastSnapshot, setLastSnapshot] = useState<Task[] | null>(null);
@@ -530,6 +682,17 @@ function App() {
   const [today, setToday] = useState(getBudapestToday());
   const [visibleCalendarIndex, setVisibleCalendarIndex] = useState(() => getBudapestToday().getMonth());
   const [activeTab, setActiveTab] = useState('Teendők');
+  const [homeTarget, setHomeTarget] = useState<{route: HomeRoute; revision: number}>({route:{page:'dashboard'},revision:0});
+  const homeToday = toLocalDateKey(today.getFullYear(),today.getMonth(),today.getDate());
+  const homeNotifications = useHomeNotifications(home, !loading && storageLoadErrors.length===0, homeToday);
+  const openHome = useCallback((route: HomeRoute = {page:'dashboard'}) => {
+    setHomeTarget(prev => ({route, revision: prev.revision+1}));
+    if (navigationRef.isReady()) navigationRef.navigate('Otthon' as never);
+    else pendingNotificationNavigationRef.current = 'Otthon';
+  }, []);
+  const editingRow = editingShoppingItemId ? shoppingItems.find(i=>i.id===editingShoppingItemId) : undefined;
+  const calendarDeadlines = useMemo(() => home.documents.deadlines.filter(d=>!d.archived)
+    .sort((a,b)=>a.due.localeCompare(b.due)), [home.documents.deadlines]);
   const [visibilityModeAfterPaid, setVisibilityModeAfterPaid] = useState<VisibilityModeAfterPaid>('dimInCalendar');
   const [showBackgroundSectionExpanded, setShowBackgroundSectionExpanded] = useState(false);
   const [statisticsBasis, setStatisticsBasis] = useState<StatisticsBasis>('dueDate');
@@ -585,7 +748,7 @@ function App() {
 
   const loadTasks = useCallback(async () => {
     try {
-      const stored = await AsyncStorage.getItem(STORAGE_KEY);
+      const stored = await appStorage.getItem(STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
         if (!Array.isArray(parsed)) throw new Error('A tárolt tétellista formátuma érvénytelen.');
@@ -609,7 +772,7 @@ function App() {
   const loadSettings = useCallback(async () => {
     try {
       const [stored, storedLastExportAt] = await Promise.all([
-        AsyncStorage.getItem(SETTINGS_STORAGE_KEY),
+        appStorage.getItem(SETTINGS_STORAGE_KEY),
         AsyncStorage.getItem(LAST_EXPORT_AT_STORAGE_KEY),
       ]);
       if (storedLastExportAt && Number.isFinite(Date.parse(storedLastExportAt))) {
@@ -663,61 +826,26 @@ function App() {
     }
   }, []);
 
-  const loadExpenses = useCallback(async () => {
+  const loadLedger = useCallback(async () => {
     try {
-      const stored = await AsyncStorage.getItem(EXPENSES_STORAGE_KEY);
-      if (!stored) {
-        storageLoadSucceededRef.current.expenses = true;
-        setStorageLoadErrors((current) => current.filter((key) => key !== 'expenses'));
-        return;
-      }
-      const parsed = JSON.parse(stored);
-      if (!Array.isArray(parsed)) throw new Error('A tárolt költéslista formátuma érvénytelen.');
-      const candidates = parsed.map((item) => normalizeImportedExpense(item));
-      if (candidates.some((item) => item === null)) throw new Error('A tárolt költéslista sérült elemet tartalmaz.');
-      const normalized = candidates as Expense[];
-      if (hasDuplicateIds(normalized)) throw new Error('A tárolt költéslista ismétlődő azonosítót tartalmaz.');
-      if (hasDuplicateShoppingPurchaseGroupLinks(normalized)) {
-        throw new Error('A tárolt költéslista ugyanahhoz a vásárláshoz több költést kapcsol.');
-      }
-      setExpenses(normalized);
-      storageLoadSucceededRef.current.expenses = true;
-      setStorageLoadErrors((current) => current.filter((key) => key !== 'expenses'));
-    } catch (err) {
-      console.warn('Költések betöltési hibája', err);
-      setStorageLoadErrors((current) => Array.from(new Set([...current, 'expenses'])));
-    }
-  }, []);
-
-  const loadShoppingList = useCallback(async () => {
-    try {
-      const [storedItems, storedActive] = await Promise.all([
-        AsyncStorage.getItem(SHOPPING_STORAGE_KEY),
-        AsyncStorage.getItem(SHOPPING_ACTIVE_STORAGE_KEY),
-      ]);
-      if (storedActive !== null && storedActive !== 'true' && storedActive !== 'false') {
-        throw new Error('A bevásárlólista értesítési beállítása sérült.');
-      }
-      if (storedItems) {
-        const parsed = JSON.parse(storedItems);
-        if (!Array.isArray(parsed)) throw new Error('A tárolt bevásárlólista formátuma érvénytelen.');
-        const candidates = parsed.map(normalizeShoppingItem);
-        if (candidates.some((item) => item === null)) throw new Error('A tárolt bevásárlólista sérült elemet tartalmaz.');
-        const normalized = candidates as ShoppingItem[];
-        if (hasDuplicateIds(normalized)) throw new Error('A tárolt bevásárlólista ismétlődő azonosítót tartalmaz.');
-        if (hasConflictingShoppingPurchaseGroupDates(normalized)) {
-          throw new Error('A tárolt bevásárlólista egyik gyűjtője több vásárlási dátumot tartalmaz.');
-        }
-        setShoppingItems(normalized);
-      }
-      if (storedActive !== null) setShoppingActive(storedActive === 'true');
+      ledgerStorage.reset();
+      const {rawExpenses,rawShopping,active,home:rawHome} = await readLedgerStorage(appStorage);
+      const expenses = JSON.parse(rawExpenses ?? '[]').map(normalizeImportedExpense);
+      const shopping = JSON.parse(rawShopping ?? '[]').map(normalizeShoppingItem);
+      if (expenses.includes(null) || shopping.includes(null) || hasDuplicateIds(expenses) ||
+          hasDuplicateIds(shopping) || hasDuplicateShoppingPurchaseGroupLinks(expenses) ||
+          hasConflictingShoppingPurchaseGroupDates(shopping)) throw new Error('Sérült vagy ismétlődő vásárlás.');
+      const home = validateHome(rawHome ?? emptyHome(), shopping, expenses);
+      replaceLedger({expenses, shopping, home});
+      if (active !== null) setShoppingActive(active === 'true');
       storageLoadSucceededRef.current.shopping = true;
-      setStorageLoadErrors((current) => current.filter((key) => key !== 'shopping'));
+      storageLoadSucceededRef.current.expenses = true;
+      setStorageLoadErrors(current => current.filter(k => k !== 'shopping' && k !== 'expenses'));
     } catch (err) {
-      console.warn('Bevásárlólista betöltési hibája', err);
-      setStorageLoadErrors((current) => Array.from(new Set([...current, 'shopping'])));
+      console.warn('Költések, bevásárlólista és Otthon betöltési hibája', err);
+      setStorageLoadErrors(current => Array.from(new Set([...current, 'expenses', 'shopping'])));
     }
-  }, []);
+  }, [replaceLedger]);
 
   const refreshShoppingNotificationAvailability = useCallback(async () => {
     if (Platform.OS !== 'android') {
@@ -777,9 +905,9 @@ function App() {
       setLoading(false);
       return;
     }
-    await Promise.all([loadTasks(), loadSettings(), loadExpenses(), loadShoppingList()]);
+    await Promise.all([loadTasks(), loadSettings(), loadLedger()]);
     setLoading(false);
-  }, [loadTasks, loadSettings, loadExpenses, loadShoppingList]);
+  }, [loadTasks, loadSettings, loadLedger]);
 
   useEffect(() => {
     void loadAllData();
@@ -787,7 +915,7 @@ function App() {
 
   useEffect(() => {
     if (!loading && storageLoadSucceededRef.current.tasks) {
-      void queueAppStorageWrite(() => AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)))
+      void queueAppStorageWrite(() => appStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)))
         .then(() => markStorageWriteSucceeded('tételek'))
         .catch((err) => reportStorageWriteError('tételek', err));
     }
@@ -804,7 +932,7 @@ function App() {
     taskNotificationMigrationStartedRef.current = true;
     void (async () => {
       try {
-        const schemaVersion = await AsyncStorage.getItem(TASK_NOTIFICATION_SCHEMA_STORAGE_KEY);
+        const schemaVersion = await appStorage.getItem(TASK_NOTIFICATION_SCHEMA_STORAGE_KEY);
         if (schemaVersion === TASK_NOTIFICATION_SCHEMA_VERSION) return;
 
         // Frissítéskor nem kérünk kéretlenül engedélyt. Ha az már adott,
@@ -828,7 +956,7 @@ function App() {
           return reconciled;
         });
 
-        await queueAppStorageWrite(() => AsyncStorage.multiSet([
+        await queueAppStorageWrite(() => appStorage.multiSet([
           [STORAGE_KEY, JSON.stringify(tasksRef.current)],
           [TASK_NOTIFICATION_SCHEMA_STORAGE_KEY, TASK_NOTIFICATION_SCHEMA_VERSION],
         ]));
@@ -844,14 +972,10 @@ function App() {
       !storageLoadSucceededRef.current.expenses ||
       !storageLoadSucceededRef.current.shopping
     ) return;
-    void queueAppStorageWrite(() => persistImportTransaction([
-      [EXPENSES_STORAGE_KEY, JSON.stringify(expenses)],
-      [SHOPPING_STORAGE_KEY, JSON.stringify(shoppingItems)],
-      [SHOPPING_ACTIVE_STORAGE_KEY, String(shoppingActive)],
-    ]))
-      .then(() => markStorageWriteSucceeded('költések és bevásárlólista'))
-      .catch((err) => reportStorageWriteError('költések és bevásárlólista', err));
-  }, [expenses, shoppingItems, shoppingActive, loading, markStorageWriteSucceeded, reportStorageWriteError]);
+    void queueAppStorageWrite(() => ledgerStorage.write(ledger, shoppingActive))
+      .then(() => markStorageWriteSucceeded('költések, bevásárlólista és Otthon'))
+      .catch((err) => reportStorageWriteError('költések, bevásárlólista és Otthon', err));
+  }, [ledger, shoppingActive, loading, markStorageWriteSucceeded, reportStorageWriteError]);
 
   useEffect(() => {
     if (loading || !storageLoadSucceededRef.current.shopping) return;
@@ -871,6 +995,12 @@ function App() {
     };
     const handleResponse = (response: Notifications.NotificationResponse | null) => {
       const data = response?.notification.request.content.data;
+      const homeRoute = homeNotificationTarget(data);
+      if (homeRoute) {
+        openHome(homeRoute);
+        Notifications.clearLastNotificationResponse();
+        return;
+      }
       const target = data?.targetTab === 'Lista' ? 'Lista'
         : data?.targetTab === 'Teendők' || typeof data?.taskId === 'string' ? 'Teendők' : null;
       if (!target) return;
@@ -881,7 +1011,7 @@ function App() {
     handleResponse(initialResponse);
     const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
     return () => subscription.remove();
-  }, []);
+  }, [openHome]);
 
   useEffect(() => {
     if (!loading && storageLoadSucceededRef.current.settings) {
@@ -892,7 +1022,7 @@ function App() {
         shoppingActive,
         paymentSummaryEnabled,
       };
-      void queueAppStorageWrite(() => AsyncStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)))
+      void queueAppStorageWrite(() => appStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)))
         .then(() => markStorageWriteSucceeded('beállítások'))
         .catch((err) => reportStorageWriteError('beállítások', err));
     }
@@ -942,8 +1072,9 @@ function App() {
         statisticsBasis,
         shoppingActive,
         paymentSummaryEnabled,
-      });
-      void writeAutomaticDeviceBackup(payload)
+      }, home);
+      automaticBackupQueue = automaticBackupQueue.catch(() => null).then(() => writeAutomaticDeviceBackup(payload));
+      void automaticBackupQueue
         .then((uri) => {
           if (!uri) return;
           setAutomaticBackupAvailable(true);
@@ -956,6 +1087,7 @@ function App() {
     return () => clearTimeout(timeout);
   }, [
     expenses,
+    home,
     loading,
     markStorageWriteSucceeded,
     reportStorageWriteError,
@@ -1026,52 +1158,33 @@ function App() {
     }
 
     if (editingShoppingItemId) {
-      setShoppingItems((current) => current.map((item) => {
-        const belongsToEditedGroup = editingItem?.completed && editingItem.purchaseGroupId &&
-          item.purchaseGroupId === editingItem.purchaseGroupId;
-        if (item.id === editingShoppingItemId) {
-          return {
-            ...item,
-            title: normalizedTitle,
-            quantity: shoppingQuantity.trim().slice(0, 60) || undefined,
-            note: shoppingNote.trim().slice(0, 240) || undefined,
-            category: shoppingCategory,
-            amount,
-            purchasedOn: editingItem?.completed ? editedPurchaseDate : item.purchasedOn,
-          };
+      if (!editingItem) return showMessage('A tétel megváltozott', 'Nyisd meg újra a bevásárlólistát.');
+      if (!applyShopping(data => {
+        if (editingItem.procurementId && !editingItem.completed) {
+          const quantity = parseQuantity(shoppingQuantity, editingItem.stockUnit!);
+          if (quantity !== editingItem.stockQuantity) data = resizeShopping(data, editingShoppingItemId, quantity);
         }
-        return belongsToEditedGroup ? { ...item, purchasedOn: editedPurchaseDate } : item;
-      }));
-      if (editingItem?.completed && editingItem.purchaseGroupId) {
-        setExpenses((current) => current.map((expense) =>
-          expense.shoppingPurchaseGroupId === editingItem.purchaseGroupId
-            ? { ...expense, purchasedAt: editedPurchaseDate }
-            : expense
-        ));
-      }
+        const shopping = data.shopping.map(item => {
+          if (item.id === editingShoppingItemId) return {
+            ...item, title: normalizedTitle, category: shoppingCategory, amount,
+            note: shoppingNote.trim().slice(0, 240) || undefined,
+            quantity: item.procurementId ? item.quantity : shoppingQuantity.trim().slice(0, 60) || undefined,
+            purchasedOn: item.completed ? editedPurchaseDate : undefined,
+          };
+          return editingItem.completed && editingItem.purchaseGroupId && editingItem.purchaseGroupId === item.purchaseGroupId && item.completed
+            ? {...item, purchasedOn: editedPurchaseDate} : item;
+        });
+        return syncShoppingDetails({...data, shopping});
+      })) return;
       setEditingShoppingItemId(null);
-      if (editingItem?.completed) {
-        const currentDate = getBudapestToday();
-        setShoppingPurchaseDate(toLocalDateKey(
-          currentDate.getFullYear(),
-          currentDate.getMonth(),
-          currentDate.getDate()
-        ));
-      }
     } else {
       const item: ShoppingItem = {
-        id: createId(),
-        title: normalizedTitle,
+        id: createId(), title: normalizedTitle,
         quantity: shoppingQuantity.trim().slice(0, 60) || undefined,
         note: shoppingNote.trim().slice(0, 240) || undefined,
-        category: shoppingCategory,
-        amount,
-        completed: false,
-        createdAt: new Date().toISOString(),
+        category: shoppingCategory, amount, completed: false, createdAt: new Date().toISOString(),
       };
-      const nextShoppingItems = [item, ...shoppingItems];
-      shoppingItemsRef.current = nextShoppingItems;
-      setShoppingItems(nextShoppingItems);
+      if (!applyShopping(data => ({...data, shopping: [item, ...data.shopping]}))) return;
       if (shoppingActive) void requestShoppingNotificationAccess();
     }
     setShoppingTitle('');
@@ -1085,12 +1198,12 @@ function App() {
       currentDate.getMonth(),
       currentDate.getDate()
     ));
-  }, [editingShoppingItemId, requestShoppingNotificationAccess, shoppingActive, shoppingAmount, shoppingCategory, shoppingItems, shoppingNote, shoppingPurchaseDate, shoppingQuantity, shoppingTitle]);
+  }, [applyShopping, editingShoppingItemId, requestShoppingNotificationAccess, shoppingActive, shoppingAmount, shoppingCategory, shoppingItems, shoppingNote, shoppingPurchaseDate, shoppingQuantity, shoppingTitle]);
 
   const editShoppingItem = useCallback((item: ShoppingItem) => {
     setEditingShoppingItemId(item.id);
     setShoppingTitle(item.title);
-    setShoppingQuantity(item.quantity ?? '');
+    setShoppingQuantity(item.stockQuantity !== undefined ? String(item.stockQuantity).replace('.', ',') : item.quantity ?? '');
     setShoppingNote(item.note ?? '');
     setShoppingAmount(item.amount !== undefined ? String(item.amount) : '');
     setShoppingCategory(item.category);
@@ -1122,76 +1235,21 @@ function App() {
     if (editingShoppingItemId && ids.includes(editingShoppingItemId)) {
       cancelShoppingItemEdit();
     }
-    const idSet = new Set(ids);
-    const completedAt = new Date().toISOString();
-    const purchaseGroupId = createId();
-    setShoppingItems((current) => current.map((item) => idSet.has(item.id) && !item.completed
-      ? { ...item, completed: true, completedAt, purchasedOn, purchaseGroupId }
-      : item));
+    if (!applyShopping(data => completeShopping(data, ids, purchasedOn))) return;
     setSelectedShoppingIds(new Set());
     setShoppingSelectionMode(false);
-    const currentDate = getBudapestToday();
-    setShoppingPurchaseDate(toLocalDateKey(
-      currentDate.getFullYear(),
-      currentDate.getMonth(),
-      currentDate.getDate()
-    ));
-  }, [cancelShoppingItemEdit, editingShoppingItemId, shoppingPurchaseDate]);
+    setShoppingPurchaseDate(dayKey());
+  }, [applyShopping, cancelShoppingItemEdit, editingShoppingItemId, shoppingPurchaseDate]);
 
   const toggleShoppingItem = useCallback((id: string) => {
-    const target = shoppingItems.find((item) => item.id === id);
-    if (!target) return;
-    const purchasedOn = shoppingPurchaseDate.trim();
-    if (!target.completed && !isValidDateKey(purchasedOn)) {
-      Alert.alert('Érvénytelen vásárlási dátum', 'A dátum formátuma ÉÉÉÉ-HH-NN legyen.');
+    const target = shoppingItems.find(item => item.id === id);
+    if (!target || target !== ledgerRef.current.shopping.find(item => item.id === id)) return;
+    if (!target.completed) {
+      completeShoppingItems([id]);
       return;
     }
-    const removesLastGroupItem = target.completed && target.purchaseGroupId &&
-      shoppingItems.filter((item) =>
-        item.completed && item.purchaseGroupId === target.purchaseGroupId
-      ).length === 1;
-    if (removesLastGroupItem && target.purchaseGroupId) {
-      setExpenses((current) => current.map((expense) =>
-        expense.shoppingPurchaseGroupId === target.purchaseGroupId
-          ? { ...expense, shoppingPurchaseGroupId: undefined }
-          : expense
-      ));
-    }
-    if (editingShoppingItemId === id) cancelShoppingItemEdit();
-    setShoppingItems((current) => {
-      const currentTarget = current.find((item) => item.id === id);
-      if (!currentTarget) return current;
-      if (currentTarget.completed) {
-        return current.map((item) => item.id === id
-          ? {
-              ...item,
-              completed: false,
-              completedAt: undefined,
-              purchasedOn: undefined,
-              purchaseGroupId: undefined,
-            }
-          : item);
-      }
-      const completedAt = new Date().toISOString();
-      return current.map((item) => item.id === id
-        ? {
-            ...item,
-            completed: true,
-            completedAt,
-            purchasedOn,
-            purchaseGroupId: createId(),
-          }
-        : item);
-    });
-    if (!target.completed) {
-      const currentDate = getBudapestToday();
-      setShoppingPurchaseDate(toLocalDateKey(
-        currentDate.getFullYear(),
-        currentDate.getMonth(),
-        currentDate.getDate()
-      ));
-    }
-  }, [cancelShoppingItemEdit, editingShoppingItemId, shoppingItems, shoppingPurchaseDate]);
+    if (applyShopping(data => undoShopping(data, id)) && editingShoppingItemId === id) cancelShoppingItemEdit();
+  }, [applyShopping, cancelShoppingItemEdit, completeShoppingItems, editingShoppingItemId, shoppingItems]);
 
   const toggleShoppingSelection = useCallback((id: string) => {
     setSelectedShoppingIds((current) => {
@@ -1213,45 +1271,24 @@ function App() {
     const isLastOpenItem = deletedItem?.completed === false &&
       shoppingItems.filter((item) => !item.completed).length === 1;
     if (isLastOpenItem) setShoppingSelectionMode(false);
-    const removesLastGroupItem = deletedItem?.completed && deletedItem.purchaseGroupId &&
-      shoppingItems.filter((item) =>
-        item.completed && item.purchaseGroupId === deletedItem.purchaseGroupId
-      ).length === 1;
-    if (removesLastGroupItem && deletedItem.purchaseGroupId) {
-      setExpenses((current) => current.map((expense) =>
-        expense.shoppingPurchaseGroupId === deletedItem.purchaseGroupId
-          ? { ...expense, shoppingPurchaseGroupId: undefined }
-          : expense
-      ));
-    }
-    setShoppingItems((current) => current.filter((item) => item.id !== id));
+    if (!applyShopping(data => deleteShopping(data, id))) return;
     setSelectedShoppingIds((current) => {
       if (!current.has(id)) return current;
       const next = new Set(current);
       next.delete(id);
       return next;
     });
-  }, [cancelShoppingItemEdit, editingShoppingItemId, shoppingItems]);
+  }, [applyShopping, cancelShoppingItemEdit, editingShoppingItemId, shoppingItems]);
 
   const clearCompletedShoppingItems = useCallback(() => {
     const editingItem = editingShoppingItemId
       ? shoppingItems.find((item) => item.id === editingShoppingItemId)
       : undefined;
     if (editingItem?.completed) cancelShoppingItemEdit();
-    const removedGroupIds = new Set(
-      shoppingItems.flatMap((item) => item.completed && item.purchaseGroupId ? [item.purchaseGroupId] : [])
-    );
-    if (removedGroupIds.size > 0) {
-      setExpenses((current) => current.map((expense) =>
-        expense.shoppingPurchaseGroupId && removedGroupIds.has(expense.shoppingPurchaseGroupId)
-          ? { ...expense, shoppingPurchaseGroupId: undefined }
-          : expense
-      ));
-    }
-    setShoppingItems((current) => current.filter((item) => !item.completed));
+    if (!applyShopping(clearCompleted)) return;
     setSelectedShoppingIds(new Set());
     setShoppingSelectionMode(false);
-  }, [cancelShoppingItemEdit, editingShoppingItemId, shoppingItems]);
+  }, [applyShopping, cancelShoppingItemEdit, editingShoppingItemId, shoppingItems]);
 
   const editingTask = useMemo(
     () => editingTaskId ? tasks.find((task) => task.id === editingTaskId) ?? null : null,
@@ -2070,6 +2107,11 @@ function App() {
   }, []);
 
   const editExpense = useCallback((expense: Expense) => {
+    if (expense.renewalId) {
+      const doc = home.documents.deadlines.find(d=>d.history.some(h=>h.id===expense.renewalId));
+      if (doc) openHome({page:'deadlines',focusId:doc.id});
+      return;
+    }
     setEditingExpenseId(expense.id);
     setExpenseMerchant(expense.merchant);
     setExpenseAmount(String(expense.amount));
@@ -2084,7 +2126,7 @@ function App() {
     setExpenseShoppingPurchaseGroupId(linkedGroupStillExists ? expense.shoppingPurchaseGroupId : undefined);
     setExpenseError(null);
     setShowExpenseModal(true);
-  }, [shoppingItems]);
+  }, [home.documents, openHome, shoppingItems]);
 
   const saveExpense = useCallback(() => {
     if (expenseSaveInProgressRef.current) return;
@@ -2423,27 +2465,7 @@ function App() {
     setShowAmountModal(true);
   }, [requestDeleteConfirmation, togglePaidForMonth]);
 
-  const normalizeImportedSettings = useCallback((settings?: AppSettings): AppSettings => {
-    return {
-      visibilityModeAfterPaid:
-        settings?.visibilityModeAfterPaid === 'hideUntilNext' ||
-        settings?.visibilityModeAfterPaid === 'alwaysShow' ||
-        settings?.visibilityModeAfterPaid === 'dimInCalendar'
-          ? settings.visibilityModeAfterPaid
-          : 'dimInCalendar',
-      // Ez csak átmeneti UI-állapot, import után is összecsukva induljon.
-      showBackgroundSectionExpanded: false,
-      statisticsBasis:
-        settings?.statisticsBasis === 'coveragePeriod' || settings?.statisticsBasis === 'dueDate'
-          ? settings.statisticsBasis
-          : 'dueDate',
-      shoppingActive: typeof settings?.shoppingActive === 'boolean' ? settings.shoppingActive : true,
-      paymentSummaryEnabled: typeof settings?.paymentSummaryEnabled === 'boolean'
-        ? settings.paymentSummaryEnabled : true,
-    };
-  }, []);
-
-  const applyImportedBackup = useCallback(async ({ tasks: importedTasks, settings, expenses: importedExpenses, shoppingList }: ParsedBackupPayload) => {
+  const applyImportedBackup = useCallback(async ({ tasks: importedTasks, settings, expenses: importedExpenses, shoppingList, home: importedHome }: ParsedBackupPayload) => {
     const localTasks = normalizeTasks(importedTasks).map((task) => ({ ...task, notificationIds: [] }));
     const nextShoppingList = shoppingList ?? shoppingItems;
     const importedGroupIds = new Set(buildShoppingPurchaseGroups(nextShoppingList).map((group) => group.id));
@@ -2458,284 +2480,141 @@ function App() {
       shoppingActive: nextShoppingActive,
     };
 
-    await queueAppStorageWrite(() => persistImportTransaction([
-      [STORAGE_KEY, JSON.stringify(localTasks)],
-      [SETTINGS_STORAGE_KEY, JSON.stringify(persistedSettings)],
-      [EXPENSES_STORAGE_KEY, JSON.stringify(nextExpenses)],
-      [SHOPPING_STORAGE_KEY, JSON.stringify(nextShoppingList)],
-      [SHOPPING_ACTIVE_STORAGE_KEY, String(nextShoppingActive)],
-    ]));
+    setLoading(true);
+    try {
+      const nextLedger = {home: importedHome, expenses: nextExpenses, shopping: nextShoppingList};
+      await queueAppStorageWrite(() => ledgerStorage.write(nextLedger, nextShoppingActive, [
+        [STORAGE_KEY, JSON.stringify(localTasks)],
+        [SETTINGS_STORAGE_KEY, JSON.stringify(persistedSettings)],
+      ]));
 
-    storageLoadSucceededRef.current = {
-      tasks: true,
-      expenses: true,
-      settings: true,
-      shopping: true,
-    };
-    setStorageLoadErrors([]);
-    setLastSnapshot(tasks);
-    setTasks(localTasks);
-    setVisibilityModeAfterPaid(settings.visibilityModeAfterPaid);
-    setShowBackgroundSectionExpanded(false);
-    setStatisticsBasis(settings.statisticsBasis === 'coveragePeriod' ? 'coveragePeriod' : 'dueDate');
-    setShoppingActive(nextShoppingActive);
-    setPaymentSummaryEnabled(settings.paymentSummaryEnabled ?? true);
-    setExpenses(nextExpenses);
-    setShoppingItems(nextShoppingList);
-    setShoppingSelectionMode(false);
-    setSelectedShoppingIds(new Set());
-    setEditingShoppingItemId(null);
-    setShoppingTitle('');
-    setShoppingQuantity('');
-    setShoppingNote('');
-    setShoppingAmount('');
-    setShoppingCategory('élelmiszer');
-    setShowAddModal(false);
-    resetTaskForm();
-    setShowDetailsModal(false);
-    setSelectedTask(null);
-    setNewPeriodStartDate('');
-    setNewPeriodEndDate('');
-    setNewPeriodAmount('');
-    setShowAmountModal(false);
-    setAmountInput('');
-    setPendingPayment(null);
-    setDeleteConfirmation(null);
-    setShowExpenseModal(false);
-    resetExpenseForm();
-    const importedAt = getBudapestToday();
-    setShoppingPurchaseDate(toLocalDateKey(
-      importedAt.getFullYear(),
-      importedAt.getMonth(),
-      importedAt.getDate()
-    ));
-    setExpandedGroups((current) => new Set(
-      Array.from(current).filter((key) => !key.startsWith('shopping:'))
-    ));
-    await Promise.all(tasks.map((task) => {
-      invalidateTaskNotificationSync(task.id);
-      return cancelTaskNotifications(task.notificationIds ?? [], task.id);
-    }));
-    const scheduled = await Promise.all(localTasks.map(async (task) => ({
-      taskId: task.id,
-      notificationIds: await scheduleTaskNotifications(task),
-    })));
-    const notificationIdsByTask = new Map(
-      scheduled.map((item) => [item.taskId, item.notificationIds] as const)
-    );
-    const scheduledTasks = localTasks.map((task) => ({
-      ...task,
-      notificationIds: notificationIdsByTask.get(task.id) ?? [],
-    }));
-    // Az import csak az új értesítésazonosítók tartós mentése után tekinthető késznek.
-    await queueAppStorageWrite(() => AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(scheduledTasks)));
-    tasksRef.current = scheduledTasks;
-    setTasks(scheduledTasks);
-  }, [expenses, resetExpenseForm, resetTaskForm, shoppingActive, shoppingItems, tasks]);
+      storageLoadSucceededRef.current = {
+        tasks: true,
+        expenses: true,
+        settings: true,
+        shopping: true,
+      };
+      setStorageLoadErrors([]);
+      setLastSnapshot(null);
+      tasksRef.current = localTasks;
+      setTasks(localTasks);
+      setVisibilityModeAfterPaid(settings.visibilityModeAfterPaid);
+      setShowBackgroundSectionExpanded(false);
+      setStatisticsBasis(settings.statisticsBasis === 'coveragePeriod' ? 'coveragePeriod' : 'dueDate');
+      setShoppingActive(nextShoppingActive);
+      setPaymentSummaryEnabled(settings.paymentSummaryEnabled ?? true);
+      replaceLedger(nextLedger);
+      setShoppingSelectionMode(false);
+      setSelectedShoppingIds(new Set());
+      setEditingShoppingItemId(null);
+      setShoppingTitle('');
+      setShoppingQuantity('');
+      setShoppingNote('');
+      setShoppingAmount('');
+      setShoppingCategory('élelmiszer');
+      setShowAddModal(false);
+      resetTaskForm();
+      setShowDetailsModal(false);
+      setSelectedTask(null);
+      setNewPeriodStartDate('');
+      setNewPeriodEndDate('');
+      setNewPeriodAmount('');
+      setShowAmountModal(false);
+      setAmountInput('');
+      setPendingPayment(null);
+      setDeleteConfirmation(null);
+      setShowExpenseModal(false);
+      resetExpenseForm();
+      const importedAt = getBudapestToday();
+      setShoppingPurchaseDate(toLocalDateKey(
+        importedAt.getFullYear(),
+        importedAt.getMonth(),
+        importedAt.getDate()
+      ));
+      setExpandedGroups((current) => new Set(
+        Array.from(current).filter((key) => !key.startsWith('shopping:'))
+      ));
+      try {
+        await Promise.all(tasks.map((task) => {
+          invalidateTaskNotificationSync(task.id);
+          return cancelTaskNotifications(task.notificationIds ?? [], task.id);
+        }));
+        const scheduled = await Promise.all(localTasks.map(async (task) => ({
+          taskId: task.id,
+          notificationIds: await scheduleTaskNotifications(task),
+        })));
+        const notificationIdsByTask = new Map(
+          scheduled.map((item) => [item.taskId, item.notificationIds] as const)
+        );
+        const scheduledTasks = localTasks.map((task) => ({
+          ...task,
+          notificationIds: notificationIdsByTask.get(task.id) ?? [],
+        }));
+        // Az adatcsere már megtörtént; az értesítések hibája nem adatvesztés.
+        await queueAppStorageWrite(() => appStorage.setItem(STORAGE_KEY, JSON.stringify(scheduledTasks)));
+        tasksRef.current = scheduledTasks;
+        setTasks(scheduledTasks);
+      } catch (error) {
+        console.warn('Az import utáni értesítésfrissítés nem teljes.', error);
+        showMessage('Az adatok visszaálltak', 'A fizetési értesítések egy részét ellenőrizni kell.');
+      }
+    } finally { setLoading(false); }
+  }, [expenses, replaceLedger, resetExpenseForm, resetTaskForm, shoppingActive, shoppingItems, tasks]);
 
   const importBackupPayload = useCallback(async (
     payload: unknown,
     options?: { requireConfirmation?: boolean; onImported?: () => void; showErrorAlerts?: boolean }
   ): Promise<boolean> => {
-    const parsedPayload = payload as any;
-    const showErrorAlerts = options?.showErrorAlerts ?? true;
-    const rejectImport = (message: string) => {
-      if (showErrorAlerts) Alert.alert('Hiba', message);
-      else setPasteImportError(message);
+    let backup: ParsedBackupPayload;
+    try {
+      backup = parseBackup(payload, {
+        visibilityModeAfterPaid, showBackgroundSectionExpanded: false, statisticsBasis, shoppingActive, paymentSummaryEnabled,
+      }, ledgerRef.current);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Érvénytelen mentés.';
+      if (options?.showErrorAlerts === false) setPasteImportError(message);
+      else showMessage('Nem történt import', message);
       return false;
+    }
+    const run = async () => {
+      try {
+        await applyImportedBackup(backup);
+        options?.onImported?.();
+        showMessage('Siker', 'A biztonsági mentés visszaállt.');
+        return true;
+      } catch (err) {
+        console.warn('Import alkalmazási hiba', err);
+        showMessage('Hiba', 'Az import nem sikerült. Ellenőrizd az elérhető tárhelyet.');
+        return false;
+      }
     };
-
-    if (
-      !Array.isArray(parsedPayload) &&
-      (!parsedPayload || typeof parsedPayload !== 'object')
-    ) {
-      return rejectImport('Az importált adat formátuma érvénytelen.');
-    }
-
-    const rawVersion = Array.isArray(parsedPayload) ? undefined : parsedPayload.version;
-    if (
-      rawVersion !== undefined &&
-      (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 9)
-    ) {
-      return rejectImport(
-        Number.isInteger(rawVersion) && rawVersion > 9
-          ? 'A mentés az app egy újabb, még nem támogatott verziójából származik.'
-          : 'A mentés verziószáma érvénytelen.'
-      );
-    }
-
-    const isCompleteBackupVersion = [5, 6, 7, 8, 9].includes(rawVersion);
-    if (isCompleteBackupVersion) {
-      if (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings)) {
-        return rejectImport(`A ${rawVersion}-os verziójú mentésből hiányoznak az érvényes beállítások.`);
-      }
-      if (!Array.isArray(parsedPayload.expenses) || !Array.isArray(parsedPayload.shoppingList)) {
-        return rejectImport(`A ${rawVersion}-os verziójú mentés nem tartalmaz teljes költés- és bevásárlólista-adatot.`);
-      }
-    }
-
-    const imported = Array.isArray(parsedPayload) ? parsedPayload : parsedPayload.tasks;
-
-    if (!Array.isArray(imported)) {
-      return rejectImport('Az importált adat nem tartalmaz érvényes tétellistát.');
-    }
-
-    const taskCandidates = imported.map((item) => normalizeImportedTask(item));
-    if (taskCandidates.some((item) => item === null)) {
-      return rejectImport('A mentés legalább egy sérült vagy érvénytelen tételt tartalmaz; semmit sem importáltunk.');
-    }
-    const normalized = taskCandidates as Task[];
-    if (hasDuplicateIds(normalized)) {
-      return rejectImport('A mentésben ismétlődő tételazonosító található; semmit sem importáltunk.');
-    }
-
-    if (
-      !Array.isArray(parsedPayload) &&
-      parsedPayload.settings !== undefined &&
-      (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings))
-    ) {
-      return rejectImport('A mentés beállításai érvénytelenek.');
-    }
-
-    const rawSettings = !Array.isArray(parsedPayload) ? parsedPayload.settings : undefined;
-    if (rawSettings) {
-      if (
-        (rawSettings.visibilityModeAfterPaid !== undefined &&
-          !['hideUntilNext', 'dimInCalendar', 'alwaysShow'].includes(rawSettings.visibilityModeAfterPaid)) ||
-        (rawSettings.showBackgroundSectionExpanded !== undefined &&
-          typeof rawSettings.showBackgroundSectionExpanded !== 'boolean') ||
-        (rawSettings.statisticsBasis !== undefined &&
-          !['coveragePeriod', 'dueDate'].includes(rawSettings.statisticsBasis)) ||
-        (rawSettings.shoppingActive !== undefined && typeof rawSettings.shoppingActive !== 'boolean')
-      ) {
-        return rejectImport('A mentés legalább egy ismeretlen beállításértéket tartalmaz.');
-      }
-      if (isCompleteBackupVersion && (
-        rawSettings.visibilityModeAfterPaid === undefined ||
-        rawSettings.showBackgroundSectionExpanded === undefined ||
-        rawSettings.statisticsBasis === undefined ||
-        rawSettings.shoppingActive === undefined
-      )) {
-        return rejectImport(`A ${rawVersion}-os verziójú mentés beállításai hiányosak.`);
-      }
-    }
-
-    const fallbackSettings: AppSettings = {
-      visibilityModeAfterPaid,
-      showBackgroundSectionExpanded: false,
-      statisticsBasis,
-      shoppingActive,
-    };
-    const settings = normalizeImportedSettings({
-      ...fallbackSettings,
-      ...(!Array.isArray(parsedPayload) && parsedPayload.settings !== undefined
-        ? parsedPayload.settings
-        : {}),
-    });
-
-    let importedExpenses: Expense[] | undefined;
-    if (!Array.isArray(parsedPayload) && parsedPayload.expenses !== undefined) {
-      if (!Array.isArray(parsedPayload.expenses)) {
-        return rejectImport('A mentés költéslistájának formátuma érvénytelen.');
-      }
-      const candidates = parsedPayload.expenses.map((item: unknown) => normalizeImportedExpense(item));
-      if (candidates.some((item: Expense | null) => item === null)) {
-        return rejectImport('A mentés legalább egy sérült költést tartalmaz; semmit sem importáltunk.');
-      }
-      importedExpenses = candidates as Expense[];
-      if (hasDuplicateIds(importedExpenses)) {
-        return rejectImport('A mentésben ismétlődő költésazonosító található; semmit sem importáltunk.');
-      }
-      if (hasDuplicateShoppingPurchaseGroupLinks(importedExpenses)) {
-        return rejectImport('A mentés ugyanahhoz a bevásárláshoz több költést kapcsol; semmit sem importáltunk.');
-      }
-    }
-
-    let importedShoppingList: ShoppingItem[] | undefined;
-    if (!Array.isArray(parsedPayload) && parsedPayload.shoppingList !== undefined) {
-      if (!Array.isArray(parsedPayload.shoppingList)) {
-        return rejectImport('A mentés bevásárlólistájának formátuma érvénytelen.');
-      }
-      const candidates = parsedPayload.shoppingList.map((item: unknown) => normalizeShoppingItem(item));
-      if (candidates.some((item: ShoppingItem | null) => item === null)) {
-        return rejectImport('A mentés legalább egy sérült listaelemet tartalmaz; semmit sem importáltunk.');
-      }
-      importedShoppingList = candidates as ShoppingItem[];
-      if (hasDuplicateIds(importedShoppingList)) {
-        return rejectImport('A mentésben ismétlődő listaelem-azonosító található; semmit sem importáltunk.');
-      }
-      if (hasConflictingShoppingPurchaseGroupDates(importedShoppingList)) {
-        return rejectImport('A mentés egyik bevásárlási gyűjtője több dátumot tartalmaz; semmit sem importáltunk.');
-      }
-    }
-
-    const effectiveExpenses = importedExpenses ?? expenses;
-    const effectiveShoppingList = importedShoppingList ?? shoppingItems;
-    const effectiveGroups = buildShoppingPurchaseGroups(effectiveShoppingList);
-    const effectiveGroupsById = new Map(effectiveGroups.map((group) => [group.id, group] as const));
-    const hasMismatchedLinkedDate = effectiveExpenses.some((expense) => {
-      if (!expense.shoppingPurchaseGroupId) return false;
-      const linkedGroup = effectiveGroupsById.get(expense.shoppingPurchaseGroupId);
-      return linkedGroup !== undefined && linkedGroup.purchasedOn !== expense.purchasedAt;
-    });
-    if (hasMismatchedLinkedDate) {
-      return rejectImport('A mentésben egy kapcsolt nyugta és bevásárlási gyűjtő dátuma eltér; semmit sem importáltunk.');
-    }
-
-    const parsedBackup: ParsedBackupPayload = {
-      tasks: normalized,
-      settings,
-      expenses: importedExpenses,
-      shoppingList: importedShoppingList,
-    };
-
-    if (options?.requireConfirmation) {
-      Alert.alert(
-        'Import megerősítése',
-        [
-          'A jelenlegi adatok felülírása:',
-          `• tételek: ${normalized.length}`,
-          `• költések: ${importedExpenses ? importedExpenses.length : 'változatlan'}`,
-          `• listaelemek: ${importedShoppingList ? importedShoppingList.length : 'változatlan'}`,
-          'A művelet csak teljes, érvényes mentéssel indul el.',
-        ].join('\n'),
-        [
-          { text: 'Mégse', style: 'cancel' },
-          {
-            text: 'Import',
-            style: 'destructive',
-            onPress: async () => {
-              try {
-                await applyImportedBackup(parsedBackup);
-                options?.onImported?.();
-                Alert.alert('Siker', 'A biztonsági mentés teljesen visszaállt.');
-              } catch (err) {
-                console.warn('Import alkalmazási hiba', err);
-                Alert.alert('Hiba', 'Az import nem fejeződött be; a korábbi adatokat helyreállítottuk.');
-              }
-            },
-          },
-        ]
-      );
+    if (!options?.requireConfirmation) return run();
+    const version = (payload as {version?: number}).version ?? 1;
+    const warning = [
+      'A jelenlegi adatok felülírása',
+      '• Tételek: ' + backup.tasks.length,
+      '• Költések: ' + (backup.expenses?.length ?? 'változatlan'),
+      '• Listaelemek: ' + (backup.shoppingList?.length ?? 'változatlan'),
+      version === 10
+        ? 'Az Otthon adatait is lecseréli (' + backup.home.documents.deadlines.length + ' határidő, ' + backup.home.stock.items.length + ' leltári tétel).'
+        : version >= 5
+          ? 'Ez régi mentés! Az összes jelenlegi Otthon-adat, határidő, leltár, beszerzés és előzmény törlődik. Előbb készíts saját exportot!'
+          : 'Részleges régi mentés. Az Otthon adatai megmaradnak.',
+    ].join('\n');
+    if (Platform.OS === 'web') {
+      if (window.confirm(warning)) return run();
       return true;
     }
-
-    await applyImportedBackup(parsedBackup);
-    options?.onImported?.();
+    Alert.alert('Import megerősítése', warning, [
+      {text:'Mégse', style:'cancel'}, {text:'Import', style:'destructive', onPress: () => void run()},
+    ]);
     return true;
-  }, [
-    applyImportedBackup,
-    expenses,
-    normalizeImportedSettings,
-    shoppingActive,
-    shoppingItems,
-    statisticsBasis,
-    visibilityModeAfterPaid,
-  ]);
+  }, [applyImportedBackup, shoppingActive, statisticsBasis, paymentSummaryEnabled, visibilityModeAfterPaid]);
 
   const restoreAutomaticDeviceBackup = useCallback(async () => {
     try {
-      const payload = await readAutomaticDeviceBackup();
+      await automaticBackupQueue.catch(() => null);
+      const payload = await readAutomaticDeviceBackup(ledgerRef.current);
       if (!payload) {
         Alert.alert('Nincs helyi mentés', 'Ezen az eszközön még nem található használható automatikus FizRutin-mentés.');
         return;
@@ -2750,31 +2629,39 @@ function App() {
   const exportAppData = useCallback(async () => {
     try {
       await appStorageWriteQueue.catch(() => undefined);
-      const baseDir = FileSystem.documentDirectory || FileSystem.cacheDirectory;
-      if (!baseDir) {
-        Alert.alert('Hiba', 'Nem érhető el export könyvtár ezen az eszközön.');
-        return;
-      }
-
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const fileUri = `${baseDir}fizrutin-export-${stamp}.json`;
+      const fileName = `fizrutin-export-${stamp}.json`;
       const payload = createBackupPayload(tasks, expenses, shoppingItems, {
         visibilityModeAfterPaid,
         showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
         paymentSummaryEnabled,
-      });
-      const serializedPayload = JSON.stringify(payload, null, 2);
+      }, home);
+      const serializedPayload = JSON.stringify(payload);
 
       if (serializedPayload.length > MAX_IMPORT_TEXT_LENGTH) {
-        Alert.alert(
+        showMessage(
           'A mentés túl nagy',
-          'Az adatok mérete meghaladja a biztonságosan visszaállítható 20 MB-ot. Készíts mentést, majd jelezd a fejlesztőnek az adatbázis-migrációhoz.'
+          'A mentés meghaladja a 20 millió karakteres korlátot. Ne töröld az app adatait, jelezd a fejlesztőnek.'
         );
         return;
       }
 
+      if (Platform.OS === 'web') {
+        const url = URL.createObjectURL(new Blob([serializedPayload], {type:'application/json'}));
+        const link = document.createElement('a');
+        link.download = fileName;
+        link.href = url;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        await queueAppStorageWrite(() => AsyncStorage.setItem(LAST_EXPORT_AT_STORAGE_KEY, payload.exportedAt));
+        setLastExportAt(payload.exportedAt);
+        return;
+      }
+      const baseDir = FileSystem.documentDirectory || FileSystem.cacheDirectory;
+      if (!baseDir) throw new Error('Nem érhető el export könyvtár ezen az eszközön.');
+      const fileUri = baseDir + fileName;
       await FileSystem.writeAsStringAsync(fileUri, serializedPayload, {
         encoding: FileSystem.EncodingType.UTF8,
       });
@@ -2791,9 +2678,9 @@ function App() {
       }
     } catch (err) {
       console.warn('Export hiba', err);
-      Alert.alert('Hiba', 'Nem sikerült az exportálás.');
+      showMessage('Hiba', 'Nem sikerült az exportálás.');
     }
-  }, [tasks, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive, paymentSummaryEnabled]);
+  }, [tasks, home, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive, paymentSummaryEnabled]);
 
   const importAppData = useCallback(async () => {
     try {
@@ -2806,26 +2693,27 @@ function App() {
       if (result.canceled) return;
       const asset = result.assets?.[0];
       if (!asset?.uri) {
-        Alert.alert('Hiba', 'A kiválasztott fájl nem olvasható.');
+        showMessage('Hiba', 'A kiválasztott fájl nem olvasható.');
         return;
       }
-      if (typeof asset.size === 'number' && asset.size > MAX_IMPORT_TEXT_LENGTH) {
-        Alert.alert('Hiba', 'A kiválasztott mentés túl nagy (legfeljebb 20 MB lehet).');
+      // Az előszűrés bájtokban, a tényleges határ az exporttal azonos karakterszámban értendő.
+      if (typeof asset.size === 'number' && asset.size > MAX_IMPORT_TEXT_LENGTH * 3) {
+        showMessage('Hiba', 'A kiválasztott mentés túl nagy (legfeljebb 20 millió karakter lehet).');
         return;
       }
 
-      const raw = await FileSystem.readAsStringAsync(asset.uri, {
+      const raw = Platform.OS === 'web' && asset.file ? await asset.file.text() : await FileSystem.readAsStringAsync(asset.uri, {
         encoding: FileSystem.EncodingType.UTF8,
       });
       if (raw.length > MAX_IMPORT_TEXT_LENGTH) {
-        Alert.alert('Hiba', 'A kiválasztott mentés túl nagy (legfeljebb 20 MB lehet).');
+        showMessage('Hiba', 'A kiválasztott mentés túl nagy (legfeljebb 20 millió karakter lehet).');
         return;
       }
       const parsed = JSON.parse(raw);
       await importBackupPayload(parsed, { requireConfirmation: true });
     } catch (err) {
       console.warn('Import hiba', err);
-      Alert.alert('Hiba', 'Nem sikerült az importálás. Ellenőrizd a JSON fájlt.');
+      showMessage('Hiba', 'Nem sikerült az importálás. Ellenőrizd a JSON fájlt.');
     }
   }, [importBackupPayload]);
 
@@ -2838,7 +2726,7 @@ function App() {
         return;
       }
       if (raw.length > MAX_IMPORT_TEXT_LENGTH) {
-        setPasteImportError('A beillesztett mentés túl nagy (legfeljebb 20 MB lehet).');
+        setPasteImportError('A beillesztett mentés túl nagy (legfeljebb 20 millió karakter lehet).');
         return;
       }
 
@@ -3297,6 +3185,13 @@ function App() {
           </View>
 
           <View style={styles.shoppingItemMetaWrap}>
+            {item.procurementId ? (
+              <TouchableOpacity style={styles.shoppingMetaChip} accessibilityRole="button"
+                onPress={()=>openHome({page:'requests',focusId:item.procurementId})}>
+                <MaterialCommunityIcons name="cart-outline" size={14} color={colors.accent}/>
+                <Text style={styles.shoppingMetaText}>Beszerzés ›</Text>
+              </TouchableOpacity>
+            ) : null}
             {item.quantity ? (
               <View style={styles.shoppingMetaChip}>
                 <MaterialCommunityIcons name="package-variant-closed" size={14} color={colors.subtle} />
@@ -3325,7 +3220,7 @@ function App() {
           {completed ? (
             <View style={styles.shoppingUndoHint}>
               <MaterialCommunityIcons name="undo-variant" size={15} color={colors.accent2} />
-              <Text style={styles.shoppingUndoHintText}>Érintsd meg a visszaállításhoz</Text>
+              <Text style={styles.shoppingUndoHintText}>{item.procurementId ? 'Érintsd meg az átvétel visszavonásához' : 'Érintsd meg a visszaállításhoz'}</Text>
             </View>
           ) : null}
         </TouchableOpacity>
@@ -3348,7 +3243,7 @@ function App() {
               onPress={() => requestDeleteConfirmation(
                 completed ? 'Teljesített tétel törlése' : 'Listaelem törlése',
                 completed
-                  ? `Biztosan törlöd ezt: „${item.title}”? A listás ára kikerül; egy összekapcsolt nyugta külön költésként megmarad.`
+                  ? `Biztosan törlöd ezt: „${item.title}”? A listás ár kikerül, a fizikai készlet és a kapcsolt nyugta megmarad.`
                   : `Biztosan törlöd ezt: „${item.title}”?`,
                 () => deleteShoppingItem(item.id)
               )}
@@ -3414,9 +3309,9 @@ function App() {
             onPress={() => editExpense(expense)}
           >
             <MaterialCommunityIcons name="pencil-outline" size={17} color={colors.accent2} />
-            <Text style={styles.taskSecondaryActionText}>Szerkesztés</Text>
+            <Text style={styles.taskSecondaryActionText}>{expense.renewalId ? 'Megújítás javítása' : 'Szerkesztés'}</Text>
           </TouchableOpacity>
-          <TouchableOpacity
+          {!expense.renewalId && <TouchableOpacity
             accessibilityRole="button"
             accessibilityLabel={`${expense.merchant} költés törlése`}
             style={[styles.taskSecondaryAction, styles.taskDeleteAction]}
@@ -3428,7 +3323,7 @@ function App() {
           >
             <MaterialCommunityIcons name="trash-can-outline" size={17} color={colors.danger} />
             <Text style={[styles.taskSecondaryActionText, styles.taskDeleteActionText]}>Törlés</Text>
-          </TouchableOpacity>
+          </TouchableOpacity>}
         </View>
       </View>
     );
@@ -3448,7 +3343,7 @@ function App() {
       tasks: 'tételek',
       expenses: 'költések',
       settings: 'beállítások',
-      shopping: 'bevásárlólista',
+      shopping: 'bevásárlólista és Otthon',
     }[key] ?? key));
     return (
       <SafeAreaView style={styles.loaderContainer}>
@@ -3558,8 +3453,8 @@ function App() {
 
             return <MaterialCommunityIcons name={iconName} size={size} color={color} />;
           },
-          tabBarButton: route.name === 'Beállítások' ? () => null : undefined,
-          tabBarItemStyle: route.name === 'Beállítások' ? styles.hiddenTabItem : undefined,
+          tabBarButton: ['Beállítások','Otthon'].includes(route.name) ? () => null : undefined,
+          tabBarItemStyle: ['Beállítások','Otthon'].includes(route.name) ? styles.hiddenTabItem : undefined,
         })}
       >
         <Tab.Screen name="Teendők">
@@ -3578,6 +3473,7 @@ function App() {
                   'Teendők',
                   'Fizetések és emlékeztetők egy áttekinthető helyen'
                 )}
+                <HomeShortcut home={home} today={homeToday} open={()=>openHome()}/>
                 {externalBackupReminderDue ? (
                   <TouchableOpacity
                     accessibilityRole="button"
@@ -3763,6 +3659,7 @@ function App() {
                         : sum + (group.totalAmount ?? 0),
                       0
                     );
+                    const monthDeadlines = calendarDeadlines.filter(d=>d.due.slice(0,7)===monthKey);
                     const monthExpenses = expensesByMonth.get(monthKey) ?? [];
                     const monthRecordedExpenseAmount = monthExpenses
                       .reduce((sum, expense) => sum + expense.amount, 0);
@@ -3979,7 +3876,9 @@ function App() {
                           showsVerticalScrollIndicator={false}
                           nestedScrollEnabled={true}
                         >
-                        {displayedGroupedItems.length === 0 &&
+                        {monthDeadlines.map(d=><DeadlineRow key={d.id} d={d} today={homeToday}
+                          open={()=>openHome({page:'deadlines', focusId:d.id})}/>)}
+                        {monthDeadlines.length === 0 && displayedGroupedItems.length === 0 &&
                         monthShoppingPurchaseGroups.length === 0 &&
                         monthStandaloneExpenses.length === 0 ? (
                           <Text style={styles.emptyText}>Nincs tétel</Text>
@@ -4508,7 +4407,7 @@ function App() {
                               <TouchableOpacity accessibilityRole="button" onPress={() => editExpense(expense)}>
                                 <Text style={styles.editText}>Szerk.</Text>
                               </TouchableOpacity>
-                              <TouchableOpacity
+                              {!expense.renewalId && <TouchableOpacity
                                 accessibilityRole="button"
                                 onPress={() => requestDeleteConfirmation(
                                   'Költés törlése',
@@ -4517,7 +4416,7 @@ function App() {
                                 )}
                               >
                                 <Text style={styles.deleteText}>Törlés</Text>
-                              </TouchableOpacity>
+                              </TouchableOpacity>}
                             </View>
                           </View>
                         ))}
@@ -4777,13 +4676,18 @@ function App() {
                   />
                   <View style={styles.shoppingInputRow}>
                     <View style={styles.fieldBlock}>
-                      <Text style={styles.fieldLabel}>Mennyiség</Text>
+                      <Text style={styles.fieldLabel}>Mennyiség{editingRow?.stockUnit ? ' ('+editingRow.stockUnit+')':''}</Text>
+                      {editingRow?.procurementId && editingRow.completed ? (
+                        <Text style={styles.cardMeta}>Módosítás előtt vond vissza az átvételt.</Text>
+                      ) : null}
                       <TextInput
                         style={styles.input}
+                        editable={!(editingRow?.procurementId && editingRow.completed)}
+                        keyboardType={editingRow?.procurementId ? 'decimal-pad' : 'default'}
                         value={shoppingQuantity}
                         onChangeText={setShoppingQuantity}
                         maxLength={60}
-                        placeholder="Például 2 db"
+                        placeholder={editingRow?.stockUnit ? 'Például 2' : 'Például 2 db'}
                         placeholderTextColor={colors.muted}
                       />
                     </View>
@@ -4939,7 +4843,7 @@ function App() {
                         style={styles.listHeaderAction}
                         onPress={() => requestDeleteConfirmation(
                           'Teljesített tételek törlése',
-                          `Biztosan törlöd mind a(z) ${completedShoppingItems.length} teljesített listaelemet? A listás árak kikerülnek, az összekapcsolt nyugták viszont külön költésként megmaradnak.`,
+                          `Biztosan törlöd mind a(z) ${completedShoppingItems.length} teljesített listaelemet? A listás árak kikerülnek, a fizikai készlet és a kapcsolt nyugták megmaradnak.`,
                           clearCompletedShoppingItems
                         )}
                       >
@@ -5507,6 +5411,18 @@ function App() {
               </SafeAreaView>
             );
           }}
+        </Tab.Screen>
+        <Tab.Screen name="Otthon">
+          {() => activeTab !== 'Otthon' ? null :
+            <HomeScreen key={homeTarget.revision} initial={homeTarget.route} ledger={ledger} today={homeToday}
+              back={()=>navigationRef.canGoBack()?navigationRef.goBack():navigationRef.navigate('Teendők' as never)}
+              openShopping={()=>navigationRef.navigate('Lista' as never)}
+              notifications={homeNotifications} applyStock={applyStock} applyDeadline={applyDeadline}
+              savePreferences={alerts=>{
+                const current = ledgerRef.current;
+                replaceLedger({...current, home:{...current.home, alerts}});
+              }}
+            />}
         </Tab.Screen>
         <Tab.Screen name="Beállítások">
           {() => {
@@ -6354,7 +6270,7 @@ function App() {
             </View>
             <Text style={styles.helper}>Illeszd be az exportált JSON teljes tartalmát.</Text>
             <TextInput
-              placeholder={'{ "version": 9, "settings": ..., "tasks": [...] }'}
+              placeholder={'{ "version": 10, "settings": ..., "tasks": [...] }'}
               placeholderTextColor={colors.muted}
               value={pasteImportText}
               onChangeText={setPasteImportText}
@@ -7489,6 +7405,7 @@ function normalizeImportedExpense(raw: unknown): Expense | null {
   if (value.category !== undefined && !validCategories.includes(value.category as Expense['category'])) return null;
   if (value.source !== undefined && !['manual', 'qr', 'ocr'].includes(value.source)) return null;
   if (value.note !== undefined && typeof value.note !== 'string') return null;
+  if (value.renewalId !== undefined && (typeof value.renewalId !== 'string' || !value.renewalId.trim() || value.shoppingPurchaseGroupId !== undefined)) return null;
   if (value.receiptCode !== undefined && typeof value.receiptCode !== 'string') return null;
   if (
     value.shoppingPurchaseGroupId !== undefined &&
@@ -7505,6 +7422,7 @@ function normalizeImportedExpense(raw: unknown): Expense | null {
     note: typeof value.note === 'string' && value.note.trim() ? value.note.trim() : undefined,
     source: value.source === 'qr' || value.source === 'ocr' ? value.source : 'manual',
     receiptCode: typeof value.receiptCode === 'string' ? value.receiptCode : undefined,
+    renewalId: value.renewalId,
     shoppingPurchaseGroupId: typeof value.shoppingPurchaseGroupId === 'string'
       ? value.shoppingPurchaseGroupId.trim()
       : undefined,
@@ -7514,6 +7432,7 @@ function normalizeImportedExpense(raw: unknown): Expense | null {
 function normalizeShoppingItem(raw: unknown): ShoppingItem | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const value = raw as Partial<ShoppingItem>;
+  if (value.procurementId !== undefined && (typeof value.id !== 'string' || !value.id.trim())) return null;
   const title = typeof value.title === 'string' ? value.title.trim() : '';
   if (!title) return null;
   const categories: ShoppingCategory[] = ['élelmiszer', 'háztartás', 'gyógyszertár', 'egyéb'];
@@ -7555,6 +7474,9 @@ function normalizeShoppingItem(raw: unknown): ShoppingItem | null {
   return {
     id,
     title,
+    procurementId: value.procurementId,
+    stockQuantity: value.stockQuantity,
+    stockUnit: value.stockUnit,
     quantity: typeof value.quantity === 'string' && value.quantity.trim() ? value.quantity.trim() : undefined,
     note: typeof value.note === 'string' && value.note.trim() ? value.note.trim() : undefined,
     category: categories.includes(value.category as ShoppingCategory)
