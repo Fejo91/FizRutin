@@ -41,6 +41,10 @@ test('04, 24 – megújítás, ismételt mentés és költségjavítás dupliká
   const corrected = saveRenewal(renewed, d.id, {...renewal, cost: 12000}, true);
   assert.equal(corrected.expenses.length, 1);
   assert.equal(corrected.expenses[0].amount, 12000);
+  const second = newDeadline('Másik teszt', d.due);
+  const collision = {...corrected, state:saveDeadline(corrected.state, second)};
+  assert.throws(() => saveRenewal(collision, second.id, renewal));
+  assert.equal(collision.expenses[0].amount, 12000);
   const unbooked = saveRenewal(corrected, d.id, {...renewal, booked:false}, true);
   assert.equal(unbooked.expenses.length, 0);
   assert.equal(unbooked.state.deadlines[0].history.length, 1);
@@ -123,4 +127,6 @@ test('30, 31 – megújítás visszaolvasása és sérült kapcsolat elutasítá
   assert.throws(() => validateDeadlines(state, [...expenses,...expenses], new Set()));
   assert.throws(() => validateDeadlines({...state, deadlines:[...state.deadlines,...state.deadlines]}, expenses, new Set()));
   assert.throws(() => validateDeadlines({...state, deadlines:[{...d, itemId:'bogus'}]}, [], new Set()));
+  assert.throws(() => validateDeadlines({...state, deadlines:[{...d, notificationIds:['old']} ]}, [], new Set()));
+  assert.throws(() => validateDeadlines({...state, deadlines:[{...d, updatedAt:'2027-02-29T04:14:00Z'}]}, [], new Set()));
 });

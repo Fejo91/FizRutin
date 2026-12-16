@@ -58,7 +58,8 @@ function check(test: unknown, message: string): asserts test {
 }
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const amountOk = (value?: number) => value === undefined || (Number.isSafeInteger(value) && value >= 0);
-const stamp = (value: unknown) => text(value) && Number.isFinite(Date.parse(value));
+const stamp = (value: unknown) => text(value) && validDay(value.slice(0, 10)) &&
+  value[10] === 'T' && Number.isFinite(Date.parse(value));
 const optionalText = (value: unknown) => value === undefined || typeof value === 'string';
 const validKey = (value: unknown) => text(value) && value.length <= 128 && /^[a-zA-Z0-9._-]+$/.test(value);
 const uniqueName = (title: string) => title.trim().toLocaleLowerCase('hu-HU');
@@ -131,6 +132,7 @@ function checkRenewal(r: Renewal) {
 }
 function checkDeadline(d: Deadline, categoryIds: Set<string>) {
   check(d && validKey(d.id) && text(d.title), 'Add meg a határidő nevét.');
+  check(!('notificationIds' in d) && !('notificationId' in d), 'A mentés készülékhez kötött határidő-azonosítót tartalmaz.');
   check(categoryIds.has(d.categoryId), 'Ismeretlen határidő-kategória.');
   check(validDay(d.due), 'Adj meg valós lejárati dátumot ÉÉÉÉ-HH-NN formátumban.');
   check(d.start === undefined || (validDay(d.start) && d.start <= d.due),
@@ -231,6 +233,8 @@ export function saveRenewal(book: DeadlineBook, deadlineId: string, draft: Renew
   const found = history.findIndex(r => r.id === draft.id);
   if (!correction && found >= 0) return book;
   check(!correction || found >= 0, 'Ez a megújítás már nem található.');
+  check(!book.state.deadlines.some(other => other !== d && other.history.some(r => r.id === draft.id)),
+    'Ez az azonosító már egy másik megújításhoz tartozik.');
   const index = correction ? found : history.length;
   check(correction || (!d.archived && draft.previousDue === d.due && draft.previousStart === d.start),
     'A határidő megváltozott. Nyisd meg újra a megújítást.');
