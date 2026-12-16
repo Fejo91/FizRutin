@@ -77,6 +77,7 @@ const store = {
   assert.deepEqual(writes.at(-1),[keys.expenses]);
   await ledgerStorage.write(bought,true,[['@fizrutin/tasks','[]']]);
   assert.ok(writes.at(-1).includes(keys.movements));
+  await journalPages(initial);
   await migrations(initial,bought);
   await pages(bought);
   await damagedImport(initial,bought);
@@ -91,6 +92,41 @@ async function load(paged = true) {
   const ledger = {home:raw.home,shopping:JSON.parse(raw.rawShopping),expenses:JSON.parse(raw.rawExpenses)};
   validateHome(ledger.home,ledger.shopping,ledger.expenses);
   return ledger;
+}
+
+async function journalPages(initial) {
+  data.clear();
+  const db=createStorage(store);
+  const {items,requests,movements,...stock}=initial.home.stock;
+  const legacy={...initial.home,stock,layout:1};
+  await db.multiSet([[keys.home,JSON.stringify(legacy)],[keys.active,'true'],
+    [keys.expenses,'[]'],[keys.shopping,JSON.stringify(initial.shopping)],
+    [keys.items,JSON.stringify(items)],[keys.requests,JSON.stringify(requests)],[keys.movements,JSON.stringify(movements)]]);
+  assert.deepEqual(await load(false),plain(initial));
+  const writer=createLedgerStorage(db.multiSet);
+  await writer.write(initial,true);
+  assert.deepEqual(await load(),plain(initial));
+  const topic={id:'a',kind:'general',name:'Kert',archived:false};
+  const entry=i=>({id:'j'+i,vehicleId:'a',title:'Metszés',date:'1999-02-28'});
+  const garage={vehicles:[topic],plans:[],entries:Array.from({length:130},(_,i)=>entry(i))};
+  const next={...initial,home:{...initial.home,garage}};
+  await writer.write(next,true);
+  assert.deepEqual(await load(),plain(next));
+  const more={...next,home:{...next.home,garage:{...garage,entries:[entry(130),...garage.entries]}}};
+  fail='commit';
+  await assert.rejects(writer.write(more,true));
+  fail=undefined;
+  assert.deepEqual(await load(),plain(next));
+  staged.length=0;
+  await writer.write(more,true);
+  assert.deepEqual(staged.filter(k=>k.startsWith(keys.entries+'/page/')).map(k=>k.split('/')[3]),['2']);
+  assert.deepEqual(await load(),plain(more));
+  staged.length=0;
+  await writer.write({...more,home:{...more.home,alerts:{mode:'off',time:'09:00'}}},true);
+  assert.equal(staged.some(k=>k.startsWith(keys.entries)),false);
+  await writer.write(initial,true);
+  assert.deepEqual(await load(),plain(initial));
+  console.log('OK: korábbi lapos formátum, 131 naplósor, íráshiba és visszaállítás');
 }
 
 async function migrations(initial,bought) {

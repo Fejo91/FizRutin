@@ -1,10 +1,12 @@
 import { resolveReceipts, validateReceipts, type ReceiptChoice } from './receipts';
+import { validateGarage, type Garage } from '../garage/model';
+import { validateJournalExpenses } from '../garage/accounting';
 import type { AssetDates, Expense, ShoppingItem } from './types';
 import { emptyDeadlines, setAssetArchived, setAssetDates, validateDeadlines, DeadlineState, DeadlineBook } from './deadlines';
 import { emptyStock, StockData, StockState, validateStock } from './stock';
 
 export type Preferences = { mode: 'immediate' | 'daily' | 'off'; time: string };
-export type Home = { stock: StockState; documents: DeadlineState; alerts: Preferences };
+export type Home = { stock: StockState; documents: DeadlineState; alerts: Preferences; garage?: Garage };
 export type Ledger = { home: Home; expenses: Expense[]; shopping: ShoppingItem[] };
 export function emptyHome(): Home {
   return {stock: emptyStock(), documents: emptyDeadlines(), alerts: {mode: 'immediate', time: '09:00'}};
@@ -20,7 +22,9 @@ export function validateHome(input: unknown, shopping: ShoppingItem[], expenses:
   const stock = validateStock(raw.stock, shopping);
   validateReceipts(expenses, shopping, stock);
   const documents = checkedDocuments(raw.documents, expenses, stock);
-  return {stock, documents, alerts: {mode: alerts.mode, time: alerts.time}};
+  const garage = raw.garage===undefined ? undefined : validateGarage(raw.garage);
+  validateJournalExpenses(garage,expenses);
+  return {stock, documents, alerts: {mode: alerts.mode, time: alerts.time}, ...(garage && {garage})};
 }
 
 function checkedDocuments(value: unknown, expenses: Expense[], stock: StockState) {

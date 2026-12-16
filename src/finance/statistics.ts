@@ -139,7 +139,9 @@ export function calculateYearlyStatistics(
   tasks: Task[], expenses: Expense[], shopping: ShoppingItem[], basis: StatisticsBasis, today: Date
 ): StatisticsYear[] {
   const endYear = today.getFullYear();
-  const firstYear = endYear - 25;
+  // A feladatbejárás eleve a saját kezdőhónaptól dolgozik. Az üres évekhez
+  // nem készül sor, de egy régi bejegyzés sem tűnhet el a kimutatásból.
+  const firstYear = 1900;
   const years = new Map<number, StatisticsYear>();
   function add(year: number, month: number, planned: number, paid: number) {
     if (year < firstYear || year > endYear || (!planned && !paid)) return;

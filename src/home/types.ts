@@ -14,6 +14,7 @@ export type Expense = {
   // Csak kifejezett visszavonásból származhat, a nyugta maga megmarad.
   pendingReceipt?: { group: string; rows: { id: string; request?: string; quantity?: number; amount?: number }[] };
   renewalId?: string;
+  journalId?: string;
 };
 
 export type ShoppingCategory = 'élelmiszer' | 'háztartás' | 'gyógyszertár' | 'egyéb';
