@@ -4,11 +4,14 @@ import { stockAlerts } from './stockModel';
 import { dayKey } from './types';
 import { compareJobs, taskPrefix, taskChannel, scheduleLimit } from '../notifications/taskNotices';
 import type { taskNotices } from '../notifications/taskNotices';
+import { journalChannel, journalNotices, type JournalReceipt } from '../garage/notices';
 
-type Destination = { page: 'requests' | 'deadlines'; focusId?: string; filter?: string };
+type Destination = { page: 'requests' | 'deadlines' | 'journal'; focusId?: string; filter?: string };
 export function homeNotificationTarget(data?: Record<string, unknown>): Destination | null {
   const key = typeof data?.focusId === 'string' && data.focusId.trim() ? data.focusId : undefined;
   if (data?.kind === 'home-deadline' && key) return { page: 'deadlines', focusId: key };
+  if (data?.kind === 'home-journal') return key ? {page:'journal',focusId:key}
+    : data.all === true ? {page:'journal'} : null;
   if (data?.kind === 'home-stock') return key ? { page: 'requests', focusId: key } : { page: 'requests', filter: 'shortage' };
   return null;
 }
@@ -59,8 +62,8 @@ export type Notice = {
   identifier: string;
   title: string;
   body: string;
-  data: {kind: 'home-stock' | 'home-deadline'; focusId?: string; taskId?: never}
-    | {taskId: string; kind?: never; focusId?: never};
+  data: {kind: 'home-stock' | 'home-deadline' | 'home-journal'; focusId?: string; taskId?: never; all?: boolean}
+    | {taskId: string; kind?: never; focusId?: never; all?: never};
   trigger: Trigger;
 };
 export type Observed = {
@@ -74,6 +77,9 @@ export type Observed = {
 export type Snapshot = {
   access: 'ready' | 'denied' | 'disabled';
   taskAccess?: 'ready' | 'denied' | 'disabled';
+  journalAccess?: 'ready' | 'denied' | 'disabled';
+  journalReceipts?: JournalReceipt[];
+  journalUnreadable?: boolean;
   limit?: number;
   scheduled: Observed[];
   presented: Observed[];
@@ -88,19 +94,25 @@ export type AlertDriver = {
   dismiss: (identifier: string) => Promise<void>;
   schedule: (notice: Notice) => Promise<void>;
   persist: (receipts: StockReceipt[]) => Promise<void>;
+  persistJournal: (receipts: JournalReceipt[]) => Promise<void>;
 };
 export type DeadlineAlertStatus = {next?: string; error?: string};
 export type AlertStatus = {
   status: string;
   warning: boolean;
   deadlineStatus: ReadonlyMap<string,DeadlineAlertStatus>;
+  journalStatus: ReadonlyMap<string,DeadlineAlertStatus>;
 };
 export function unavailableStatus(home: Home, status: string, warning: boolean): AlertStatus {
   const deadlineStatus = new Map<string,DeadlineAlertStatus>();
   for (const d of home.documents.deadlines) {
     if (d.enabled && !d.archived) deadlineStatus.set(d.id,{error:status});
   }
-  return {status, warning, deadlineStatus};
+  const journalStatus = new Map<string,DeadlineAlertStatus>();
+  for (const plan of home.garage?.plans ?? []) {
+    if (plan.enabled && !plan.archived) journalStatus.set(plan.id,{error:status});
+  }
+  return {status, warning, deadlineStatus, journalStatus};
 }
 
 function deadlineNotice(d: Deadline, days: number, at: number): Notice {
@@ -131,10 +143,12 @@ function stockNotice(identifier: string, rows: StockRow[], trigger: Trigger): No
 }
 function same(actual: Observed, wanted: Notice) {
   const task = wanted.data.taskId !== undefined;
+  const channel = task ? taskChannel : wanted.data.kind === 'home-journal' ? journalChannel : channelId;
   return actual.title === wanted.title && actual.body === wanted.body &&
     (task ? actual.data?.taskId === wanted.data.taskId
-      : actual.data?.kind === wanted.data.kind && actual.data?.focusId === wanted.data.focusId) &&
-    actual.trigger === wanted.trigger && actual.channel === (task ? taskChannel : channelId);
+      : actual.data?.kind === wanted.data.kind && actual.data?.focusId === wanted.data.focusId &&
+        actual.data?.all === wanted.data.all) &&
+    actual.trigger === wanted.trigger && actual.channel === channel;
 }
 
 export type Candidate = {
@@ -142,6 +156,7 @@ export type Candidate = {
   priority: number;
   notice: Notice;
   acknowledge?: StockRow[];
+  journalKey?: string;
 };
 type TaskPlan = (today: string) => ReturnType<typeof taskNotices>;
 function candidates(home: Home, now: number, snapshot: Snapshot, taskPlan?: TaskPlan) {
@@ -234,7 +249,11 @@ function candidates(home: Home, now: number, snapshot: Snapshot, taskPlan?: Task
   }
   const tasks = taskPlan?.(today);
   for (const job of tasks?.jobs ?? []) add(job);
-  return {queue, expected, seen, instant, current, rolling, tasks};
+  const journal = journalNotices(home.garage,today,now,budapestTime,
+    snapshot.journalReceipts ?? [],snapshot.presented,snapshot.scheduled);
+  for (const job of journal.jobs) add(job);
+  if (journal.instant) expected.set(journal.instant.identifier,journal.instant);
+  return {queue, expected, seen, instant, current, rolling, tasks, journal};
 }
 
 // A régi verzió véletlenszerű Expo-azonosítót tárolt. A változatlan
@@ -253,15 +272,16 @@ export async function syncAlerts(
 ): Promise<AlertStatus> {
   const snapshot = await driver.snapshot();
   const now = clock();
-  const {queue, expected, seen, instant, current: low, rolling, tasks} = candidates(home, now, snapshot, taskPlan);
+  const {queue, expected, seen, instant, current: low, rolling, tasks, journal} = candidates(home, now, snapshot, taskPlan);
   const ready = snapshot.access === 'ready';
   const taskReady = (snapshot.taskAccess ?? snapshot.access) === 'ready';
+  const journalReady = (snapshot.journalAccess ?? snapshot.access) === 'ready';
   const legacy = new Map<string, Notice>();
   for (const job of tasks?.jobs ?? []) legacy.set(legacyKey(job.notice)!, job.notice);
   const payment = (n: Observed) => !!tasks && (n.identifier.startsWith(taskPrefix) ||
     (typeof n.data?.taskId === 'string' && (!n.channel || n.channel === taskChannel)));
   const managed = (n: Observed) => n.identifier.startsWith(prefix) || payment(n);
-  const enabled = (n: Notice) => n.data.taskId ? taskReady : ready;
+  const enabled = (n: Notice) => n.data.taskId ? taskReady : n.data.kind === 'home-journal' ? journalReady : ready;
   function lookup(actual: Observed) {
     const wanted = expected.get(actual.identifier);
     if (wanted || !payment(actual)) return wanted;
@@ -294,10 +314,13 @@ export async function syncAlerts(
   const rejected = new Set<string>();
   const stale = new Set<string>();
   const deadlineStatus = new Map<string,DeadlineAlertStatus>();
+  const journalStatus = new Map<string,DeadlineAlertStatus>();
   function problem(job: Notice | Observed, error: string) {
-    if (job.data?.kind !== 'home-deadline' || typeof job.data.focusId !== 'string') return;
+    if (job.data?.kind !== 'home-deadline' && job.data?.kind !== 'home-journal') return;
     const id = job.data.focusId;
-    deadlineStatus.set(id, {...deadlineStatus.get(id), error});
+    if (typeof id !== 'string') return;
+    const statuses = job.data.kind === 'home-journal' ? journalStatus : deadlineStatus;
+    statuses.set(id, {...statuses.get(id), error});
   }
   async function attempt(key: string, action: () => Promise<void>) {
     try { await action(); return true; } catch { failures.add(key); return false; }
@@ -330,6 +353,18 @@ export async function syncAlerts(
     const exists = snapshot.presented.some(n => n.identifier === instantId && same(n, instant));
     if (exists || await attempt(instantId, () => driver.schedule(instant))) {
       for (const r of low) seen.set(r.cycle, now);
+    }
+  }
+  const summary = journal.instant;
+  if (journalReady && summary && !snapshot.journalUnreadable && current()) {
+    const fresh = journal.alerts.filter(row=>!journal.sent.has(row.key));
+    if (fresh.length) {
+      const visible = snapshot.presented.some(n => n.identifier === summary.identifier && same(n,summary));
+      if (visible || await attempt(summary.identifier, () => driver.schedule(summary))) {
+        for (const row of fresh) journal.sent.set(row.key,now);
+      } else {
+        for (const row of fresh) journalStatus.set(row.due.plan.id,{error:'Nem sikerült elküldeni az emlékeztetőt.'});
+      }
     }
   }
   for (const {notice} of selected) {
@@ -367,12 +402,18 @@ export async function syncAlerts(
       if (!d.archived && d.enabled) deadlineStatus.set(d.id,{error:accessError});
     }
   }
+  const journalError = !journalReady ? (snapshot.journalAccess ?? snapshot.access) === 'denied'
+    ? 'Engedélyezd a FizRutin értesítéseit a rendszerben.' : 'A Napló értesítési csatornája ki van kapcsolva.'
+    : snapshot.journalUnreadable ? 'A Napló értesítési előzménye nem olvasható; az azonnali jelzések szünetelnek.' : '';
+  if (journalError) {
+    for (const d of journal.active) journalStatus.set(d.plan.id,{error:journalError});
+  }
   for (const job of available.slice(capacity)) {
     problem(job.notice, 'Egy vagy több későbbi jelzés még vár a közös ütemezési keret miatt.');
   }
   let count = 0;
   const verifiedAt = clock();
-  for (const {notice, acknowledge, at} of selected) {
+  for (const {notice, acknowledge, at, journalKey} of selected) {
     if (typeof notice.trigger === 'number' && notice.trigger <= verifiedAt) continue;
     const actual = actualById.get(retain.get(notice.identifier) ?? notice.identifier);
     if (rejected.has(notice.identifier) || !actual || !same(actual, notice)) {
@@ -382,26 +423,41 @@ export async function syncAlerts(
     }
     count++;
     for (const r of acknowledge ?? []) seen.set(r.cycle, at);
-    if (notice.data.kind === 'home-deadline') {
+    if (journalKey) journal.sent.set(journalKey, at);
+    if (notice.data.kind === 'home-deadline' || notice.data.kind === 'home-journal') {
+      const statuses = notice.data.kind === 'home-journal' ? journalStatus : deadlineStatus;
       const id = notice.data.focusId!;
-      const status = deadlineStatus.get(id) ?? {};
+      const status = statuses.get(id) ?? {};
       if (!status.next) {
         const date = new Date(at);
-        deadlineStatus.set(id, {...status, next: dayKey(date) + ' ' + clockFormat.format(date)});
+        statuses.set(id, {...status, next: dayKey(date) + ' ' + clockFormat.format(date)});
       }
     }
   }
   if (!current()) {
     for (const row of snapshot.receipts) if (!seen.has(row.cycle)) seen.set(row.cycle, row.at);
+    for (const row of snapshot.journalReceipts ?? []) if (!journal.sent.has(row.key)) journal.sent.set(row.key,row.at);
   }
   const receipts = Array.from(seen, ([cycle, at]) => ({cycle, at}));
   if (!snapshot.receiptsUnavailable && (receipts.length !== snapshot.receipts.length || receipts.some((row, i) =>
     row.cycle !== snapshot.receipts[i].cycle || row.at !== snapshot.receipts[i].at))) {
     await attempt('receipts', () => driver.persist(receipts));
   }
+  const previous = snapshot.journalReceipts ?? [];
+  if (!snapshot.journalUnreadable && (previous.length !== journal.sent.size ||
+    previous.some(row=>journal.sent.get(row.key)!==row.at))) {
+    const rows = Array.from(journal.sent, ([key, at]) => ({key,at}));
+    if (!await attempt('journal-receipts', () => driver.persistJournal(rows))) {
+      for (const d of journal.active) {
+        const id = d.plan.id;
+        journalStatus.set(id,{...journalStatus.get(id),error:'Az értesítés helyi előzménye nem menthető.'});
+      }
+    }
+  }
   const hasWaiting = available.length > capacity || taskReady && tasks?.overflow;
   const messages = [
     accessError,
+    journal.active.length && journalError !== accessError ? journalError : '',
     snapshot.receiptsUnavailable ? 'A helyi készletjelzések naplója nem olvasható; az azonnali jelzések szünetelnek.' : '',
     tasks && !taskReady && snapshot.access !== 'denied' ? 'A tételek és emlékeztetők csatornája ki van kapcsolva.' : '',
     failures.size ? failures.size + ' értesítési hiba. Próbáld újra az ellenőrzést.' : '',
@@ -411,6 +467,6 @@ export async function syncAlerts(
   return {
     status: [count + ' ellenőrzött ütemezés.', ...messages].join(' '),
     warning: !!messages.length,
-    deadlineStatus,
+    deadlineStatus, journalStatus,
   };
 }

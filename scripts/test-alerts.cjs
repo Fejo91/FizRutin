@@ -6,26 +6,28 @@ const {emptyStock} = require('../src/home/stockModel.ts');
 const {budapestTime, syncAlerts, channelId, homeNotificationTarget} = require('../src/home/alerts.ts');
 const {taskChannel, taskNotices, scheduleLimit} = require('../src/notifications/taskNotices.ts');
 const {shoppingId, syncShoppingState} = require('../src/notifications/shoppingState.ts');
+const {journalChannel} = require('../src/garage/notices.ts');
 const rules = require('./load-app-logic.cjs')(['getOccurrenceRevealDate', 'isAnnualTaskPaidForYear','formatAmount']);
 
 function fixture() {
   const tasks = [];
   const home = {stock:emptyStock(), documents:emptyDeadlines(), alerts:{mode:'immediate', time:'09:00'}};
   const service = {
-    access:'ready', receipts:[], scheduled:[], presented:[], budapestDevice:true,
+    access:'ready', receipts:[], journalReceipts:[], scheduled:[], presented:[], budapestDevice:true,
     writes:0, now: Date.parse('2027-12-01T07:59:00Z'),
     async snapshot() { return this; },
     async verify() { return this.scheduled; },
     async schedule(job) {
       if (this.fail?.(job)) throw new Error('Teszt: az ütemezés sikertelen');
       this.writes++;
-      const notice = {...job, channel:job.data.taskId ? taskChannel : channelId};
+      const notice = {...job, channel:job.data.taskId ? taskChannel : job.data.kind==='home-journal' ? journalChannel : channelId};
       const key = job.trigger === null ? 'presented' : 'scheduled';
       this[key] = [...this[key].filter(n => n.identifier !== job.identifier), notice];
     },
     async cancel(key) { this.scheduled = this.scheduled.filter(n => n.identifier !== key); },
     async dismiss(key) { this.presented = this.presented.filter(n => n.identifier !== key); },
     async persist(rows) { this.receipts = rows; },
+    async persistJournal(rows) { this.journalReceipts = rows; },
   };
   const plan = today => taskNotices(tasks, rules, today, key=>budapestTime(key,'09:00'));
   const sync = () => syncAlerts(home,service,plan,()=>service.now);
@@ -418,4 +420,160 @@ test('Az állandó bevásárlólista csak tartalmi változáskor frissül, hiba 
   adapter.canShow=async()=>false;
   await refresh();
   assert.equal(shows,3);
+});
+
+function journalFixture(extra={}, vehicle={}) {
+  const f=fixture();
+  const car={id:'v',name:'Tesztjármű',kind:'vehicle',km:9000,asOf:'2027-12-01',archived:false,...vehicle};
+  const plan={id:'p',vehicleId:'v',title:'Szerviz',firstDue:'2027-12-12',firstKm:10000,
+    warnDays:7,warnKm:500,enabled:true,archived:false,...extra};
+  const garage={plans:[plan],vehicles:[car],entries:[]};
+  f.home.garage=garage;
+  return {...f,garage,car,plan};
+}
+
+test('Napló: a km előjelzés és a határ átlépése egyszer jelez, a dátumos példányok megszűnnek',async()=>{
+  const {sync,service,car,plan,garage}=journalFixture();
+  const report=await sync();
+  assert.equal(report.journalStatus.get(plan.id).next,'2027-12-05 09:00');
+  assert.deepEqual(service.scheduled.map(n=>n.channel),[journalChannel,journalChannel]);
+  car.km=9500;
+  await sync();
+  assert.equal(service.scheduled.length,1);
+  assert.equal(service.presented.length,1);
+  assert.deepEqual(homeNotificationTarget(service.presented[0].data),{page:'journal',focusId:'p'});
+  const resumed=fixture();
+  resumed.home.garage=JSON.parse(JSON.stringify(garage));
+  resumed.service.journalReceipts=JSON.parse(JSON.stringify(service.journalReceipts));
+  resumed.service.scheduled=JSON.parse(JSON.stringify(service.scheduled));
+  await resumed.sync();
+  assert.equal(resumed.service.writes,0);
+  car.km=9999;
+  await sync();
+  assert.equal(service.writes,3);
+  car.km=10000;
+  await sync();
+  assert.equal(service.writes,4);
+  assert.equal(service.scheduled.length,0);
+  assert.match(service.presented[0].body,/Esedékes/);
+  service.presented=[];
+  car.km++;
+  service.now=budapestTime('2027-12-13','10:00');
+  await sync();
+  assert.equal(service.writes,4);
+  garage.entries.push({id:'job',planId:plan.id,vehicleId:car.id,title:'Kész',date:'2027-12-13',km:car.km});
+  await sync();
+  assert.equal(service.presented.length,0);
+  assert.equal(service.scheduled.length,0);
+});
+
+test('Napló: általános terv, korábbi alkalom, halasztott kézbesítés és új ciklus',async()=>{
+  const {sync,service,garage,plan}=journalFixture(
+    {firstDue:undefined,firstKm:undefined,everyMonths:1},{kind:'general',km:undefined,asOf:undefined});
+  await sync();
+  assert.equal(service.writes,0);
+  garage.entries.push({id:'a',planId:plan.id,title:'Próba',vehicleId:'v',date:'2027-11-30'});
+  await sync();
+  assert.match(service.scheduled[0].body,/Legutóbb: 2027-11-30/);
+  service.now=budapestTime('2027-12-30','08:20');
+  await sync();
+  assert.equal(service.presented.length,0);
+  assert.equal(service.scheduled.length,1);
+  service.now=budapestTime('2027-12-30','09:01');
+  await sync();
+  assert.equal(service.scheduled.length,1);
+  assert.equal(service.presented.length,0);
+  service.scheduled=[];
+  await sync();
+  assert.equal(service.writes,2);
+  garage.entries.push({id:'b',planId:plan.id,title:'Próba',vehicleId:'v',date:'2027-12-30'});
+  await sync();
+  assert.equal(service.scheduled.length,2);
+  assert.equal(service.writes,4);
+  assert.match(service.scheduled[0].body,/2028-01-30/);
+  plan.archived=true;
+  await sync();
+  assert.equal(service.scheduled.length,0);
+});
+
+test('Napló: km dátum nélkül, előző bejegyzés és diszkrét figyelmeztetés',async()=>{
+  const {sync,service,garage,plan,car}=journalFixture({firstDue:undefined,firstKm:undefined,everyKm:1000});
+  garage.entries.push({id:'a',planId:plan.id,title:'Szerviz',vehicleId:'v',date:'',km:8100});
+  await sync();
+  assert.match(service.presented[0].body,/Legutóbb: 8 100 km/);
+  plan.discreet=true;
+  car.km=9100;
+  await sync();
+  assert.equal(service.presented.length,1);
+  assert.doesNotMatch(JSON.stringify(service.presented),/Szerviz|Tesztjármű|km|100/);
+  garage.entries.push({id:'b',planId:plan.id,title:'Szerviz',vehicleId:'v',date:'',km:9100});
+  await sync();
+  assert.equal(service.presented.length,0);
+  car.km=10100;
+  await sync();
+  assert.equal(service.writes,3);
+});
+
+test('Napló: múltbeli tervek egyetlen diszkrét értesítésben, csatorna és hiba után ismételhető',async()=>{
+  const {sync,service,garage,plan}=journalFixture({firstDue:'2027-11-30',discreet:true});
+  garage.plans.push({...plan,id:'q',discreet:false});
+  service.journalAccess='disabled';
+  const denied=await sync();
+  assert.equal(service.writes,0);
+  assert.match(denied.journalStatus.get('p').error,/kapcsolva/);
+  service.journalAccess='ready';
+  service.fail=()=>true;
+  const failed=await sync();
+  assert.match(failed.journalStatus.get('q').error,/sikerült/);
+  assert.equal(service.journalReceipts.length,0);
+  service.fail=undefined;
+  await sync();
+  assert.equal(service.presented.length,1);
+  assert.equal(service.writes,1);
+  assert.deepEqual(homeNotificationTarget(service.presented[0].data),{page:'journal'});
+  assert.doesNotMatch(JSON.stringify(service.presented),/Szerviz|Tesztjármű|km|2027/);
+  await sync();
+  assert.equal(service.writes,1);
+  garage.vehicles[0].archived=true;
+  await sync();
+  assert.equal(service.presented.length,0);
+});
+
+test('Napló: 09:00 előtt esedékes dátum, a dátum és a km nem dupláz, közös keret és jóváhagyás',async()=>{
+  const {sync,service,plan,car,tasks}=journalFixture({firstDue:'2027-12-01',warnDays:0});
+  car.km=9500;
+  service.limit=1;
+  tasks.push(payment('x'));
+  const result=await sync();
+  assert.equal(service.presented.length,0);
+  assert.equal(result.journalStatus.get(plan.id).next,'2027-12-01 09:00');
+  assert.equal(service.scheduled.length,1);
+  service.now+=120000;
+  service.presented=service.scheduled;
+  service.scheduled=[];
+  car.km=10001;
+  await sync();
+  assert.equal(service.writes,2);
+  assert.equal(service.scheduled[0].channel,taskChannel);
+  service.presented=[];
+  await sync();
+  assert.equal(service.presented.length,0);
+});
+
+test('Napló: megszakadt nyugtamentésnél nem ismétli a már látható diszkrét jelzést',async()=>{
+  const {sync,service,car}=journalFixture({firstDue:undefined,discreet:true});
+  car.km=9800;
+  const persist=service.persistJournal;
+  service.persistJournal=async()=>{throw new Error('Íráshiba');};
+  assert.equal((await sync()).warning,true);
+  assert.equal(service.writes,1);
+  assert.equal(service.journalReceipts.length,0);
+  service.persistJournal=persist;
+  await sync();
+  assert.equal(service.writes,1);
+  assert.equal(service.journalReceipts.length,1);
+  car.km=10000;
+  await sync();
+  assert.equal(service.writes,2);
+  assert.equal(service.presented.length,1);
 });

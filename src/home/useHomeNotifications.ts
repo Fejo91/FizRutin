@@ -9,21 +9,31 @@ import type { Task } from '../../App';
 import { taskChannel, taskNotices, type NotificationRules } from '../notifications/taskNotices';
 import { emptyDeadlines } from './deadlines';
 import { emptyStock } from './stockModel';
+import { journalChannel, type JournalReceipt } from '../garage/notices';
 
 const receiptKey = '@fizrutin/home-processed-cycles';
+const journalKey = '@fizrutin/journal-notices';
 const android = Platform.OS === 'android';
 const ios = Platform.OS === 'ios';
 const hasChannels = android && Number(Platform.Version) >= 26;
-const checking: AlertStatus = {status: 'Értesítések ellenőrzése…', warning: false, deadlineStatus: new Map()};
+const checking: AlertStatus = {
+  status:'Értesítések ellenőrzése…', warning:false, deadlineStatus:new Map(), journalStatus:new Map(),
+};
 const unavailable: AlertStatus = {
-  status:'Az Otthon helyi értesítései Androidon érhetők el.', warning:false, deadlineStatus:new Map(),
+  ...checking, status:'Az Otthon helyi értesítései Androidon érhetők el.',
 };
 
 async function setupChannel(id: string) {
   if (!hasChannels) return null;
   const existing = await Notifications.getNotificationChannelAsync(id);
   if (existing) return existing;
-  return Notifications.setNotificationChannelAsync(id, id === taskChannel ? {
+  return Notifications.setNotificationChannelAsync(id, id === journalChannel ? {
+    name: 'Napló és karbantartás',
+    description: 'Karbantartási, kilométer- és időalapú jelzések.',
+    importance: Notifications.AndroidImportance.DEFAULT,
+    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
+    sound: 'default',
+  } : id === taskChannel ? {
     name: 'Tételek és emlékeztetők',
     importance: Notifications.AndroidImportance.DEFAULT,
   } : {
@@ -59,15 +69,27 @@ function readReceipts(raw: string | null): StockReceipt[] {
   return rows;
 }
 
+// Nem kerül exportba. Külön tároljuk, így a készletjelzések naplójának
+// hibája nem állítja le a karbantartási emlékeztetőket és fordítva.
+async function readJournal(): Promise<JournalReceipt[]> {
+  const raw = await AsyncStorage.getItem(journalKey);
+  const rows = raw === null ? [] : JSON.parse(raw);
+  if (!Array.isArray(rows) || !rows.every(r => r && typeof r.key === 'string' && Number.isFinite(r.at))) {
+    throw new Error('A Napló értesítési előzménye hibás.');
+  }
+  return rows;
+}
+
 async function readScheduled() {
   return (await Notifications.getAllScheduledNotificationsAsync()).map(observed);
 }
 const driver: AlertDriver = {
   async snapshot() {
-    const [channel, payments, permission, scheduled, presented, raw] = await Promise.all([
-      setupChannel(channelId), setupChannel(taskChannel),
+    const [channel, payments, journal, permission, scheduled, presented, raw, journalReceipts] = await Promise.all([
+      setupChannel(channelId), setupChannel(taskChannel), setupChannel(journalChannel),
       Notifications.getPermissionsAsync(), readScheduled(), Notifications.getPresentedNotificationsAsync(),
       android ? AsyncStorage.getItem(receiptKey).catch(() => undefined) : null,
+      android ? readJournal().catch(()=>undefined) : [],
     ]);
     function access(c: typeof channel) {
       if (!permission.granted) return 'denied';
@@ -78,6 +100,7 @@ const driver: AlertDriver = {
     try { receipts = readReceipts(raw ?? null); } catch { receiptsUnavailable = true; }
     return {
       access: access(channel), taskAccess: access(payments), limit: ios ? 60 : undefined,
+      journalAccess:access(journal), journalReceipts, journalUnreadable:journalReceipts===undefined,
       scheduled,
       presented: presented.map(n => observed(n.request)),
       receipts, receiptsUnavailable,
@@ -88,9 +111,10 @@ const driver: AlertDriver = {
   cancel: identifier => Notifications.cancelScheduledNotificationAsync(identifier),
   dismiss: identifier => Notifications.dismissNotificationAsync(identifier),
   persist: rows => AsyncStorage.setItem(receiptKey, JSON.stringify(rows)),
+  persistJournal: rows => AsyncStorage.setItem(journalKey, JSON.stringify(rows)),
   async schedule({identifier, title, body, data, trigger}) {
     const [hour, minute] = typeof trigger === 'string' ? trigger.split(':').map(Number) : [0,0];
-    const category = data.taskId ? taskChannel : channelId;
+    const category = data.taskId ? taskChannel : data.kind === 'home-journal' ? journalChannel : channelId;
     await Notifications.scheduleNotificationAsync({
       identifier,
       content: {title, body, data: ios ? {...data, scheduledAt:trigger} : data, sound: 'default', autoDismiss: true},
@@ -98,7 +122,7 @@ const driver: AlertDriver = {
         ? { type: Notifications.SchedulableTriggerInputTypes.DAILY, channelId, hour, minute }
         : typeof trigger === 'number'
           ? { type: Notifications.SchedulableTriggerInputTypes.DATE, channelId:android ? category : undefined, date:new Date(trigger) }
-          : { channelId },
+          : { channelId: category },
     });
   },
 };
@@ -120,10 +144,10 @@ export function useHomeNotifications(
   const request = useCallback(async (task: boolean) => {
     if (!android && !ios) return;
     try {
-      const [homeChannel, payments] = await Promise.all([setupChannel(channelId), setupChannel(taskChannel)]);
+      const channels = await Promise.all([setupChannel(channelId), setupChannel(taskChannel), setupChannel(journalChannel)]);
       const access = await Notifications.getPermissionsAsync();
       if (!access.granted && access.canAskAgain) await Notifications.requestPermissionsAsync();
-      else if (!task && (!access.granted || [homeChannel,payments].some(c =>
+      else if (!task && (!access.granted || channels.some(c =>
         c?.importance === Notifications.AndroidImportance.NONE))) await Linking.openSettings();
     } finally {
       refresh();
@@ -155,11 +179,11 @@ export function useHomeNotifications(
       return cached;
     };
   }, [tasks,rules]);
-  const {documents,alerts,stock:{items,requests}} = home;
+  const {documents,alerts,garage,stock:{items,requests}} = home;
   const input = useMemo(() => ({
     revision, today, plan,
-    home: android ? {documents,alerts,stock:{...emptyStock(),items,requests}} : taskOnlyHome,
-  }), [revision,today,plan,documents,alerts,items,requests]);
+    home: android ? {documents,alerts,garage,stock:{...emptyStock(),items,requests}} : taskOnlyHome,
+  }), [revision,today,plan,documents,alerts,garage,items,requests]);
   const [result, setResult] = useState<{input: typeof input; value: AlertStatus}>();
   useEffect(() => {
     if (!ready || (!android && !ios)) return;
