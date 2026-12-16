@@ -7,12 +7,26 @@ import * as Sharing from 'expo-sharing';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Notifications from 'expo-notifications';
 import { createStorage } from './src/home/storage';
-import { createLedgerStorage, readLedgerStorage } from './src/home/persistLedger';
-import { dayKey, type AssetDates, type ShoppingCategory, type Expense, type ShoppingItem } from './src/home/types';
+import { alreadyBackedUp, beforeRestoreKey, confirmExternalCopy, externalKey, fingerprintKey, needsExternalCopy, recoveryEntry } from './src/home/backupPolicy';
+import { createLedgerStorage, readLedgerStorage, keys as ledgerKeys } from './src/home/persistLedger';
+import CalendarJump from './src/home/CalendarJump';
+import { plain, dayKey, type AssetDates, type ShoppingCategory, type Expense, type ShoppingItem } from './src/home/types';
+import {
+  calculateMonthlyBillSummary, getCoveringPeriodChildren, getOccurrencePaidAmount,
+  getTaskYear, periodInstallment,
+  getTaskOccurrenceKey, isOccurrenceDeleted, isOccurrencePaid, parseIsoDateStrict, resolveOccurrenceDay, toLocalDateKey, toMonthKey,
+} from './src/finance/occurrences';
+import { calendarBillTotals, calendarOccurrences, type CalendarOccurrence } from './src/finance/calendar';
+import {
+  buildFinancialAllocationForOccurrence, createCoverageAllocation, type StatisticsBasis,
+} from './src/finance/statistics';
+import StatisticsScreen from './src/finance/StatisticsScreen';
 import { changeStock, changeDeadline, emptyHome, validateHome, type Home, type Ledger } from './src/home/ledger';
-import { clearCompleted, completeShopping, deleteShopping, parseQuantity, resizeShopping, syncShoppingDetails, undoShopping, type StockData } from './src/home/stock';
+import { assertPurchaseDay, clearCompleted, completeShopping, deleteShopping, parseQuantity, resizeShopping, syncShoppingDetails, undoShopping, type StockData } from './src/home/stock';
+import type { ReceiptChoice } from './src/home/receipts';
 import HomeScreen, { DeadlineRow, HomeShortcut, type HomeRoute } from './src/home/HomeScreen';
 import { homeNotificationTarget } from './src/home/alerts';
+import { syncShoppingNotification } from './src/notifications/shopping';
 import { useHomeNotifications } from './src/home/useHomeNotifications';
 import type { DeadlineBook } from './src/home/deadlines';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -22,7 +36,7 @@ import {
   PAYMENT_SUMMARY_CHANNEL,
   PAYMENT_SUMMARY_ID,
 } from './src/notifications/paymentSummary';
-import { NavigationContainer, DefaultTheme, createNavigationContainerRef, useFocusEffect } from '@react-navigation/native';
+import { NavigationContainer, DefaultTheme, createNavigationContainerRef } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
@@ -30,6 +44,8 @@ import {
   ActivityIndicator,
   Alert,
   AppState,
+  FlatList,
+  SectionList,
   Linking,
   Modal,
   Platform,
@@ -49,7 +65,7 @@ import {
   SpaceGrotesk_600SemiBold,
 } from '@expo-google-fonts/space-grotesk';
 
-type Task = {
+export type Task = {
   id: string;
   title: string;
   itemType?: 'payment' | 'reminder';
@@ -93,7 +109,6 @@ type DueStatus = {
 type ActivityStatus = 'late' | 'active' | 'upcoming' | 'settled' | 'background';
 type VisibilityModeAfterPaid = 'hideUntilNext' | 'dimInCalendar' | 'alwaysShow';
 type ReappearanceMode = 'periodStart' | 'daysBeforeDue';
-type StatisticsBasis = 'dueDate' | 'coveragePeriod';
 
 type AppSettings = {
   visibilityModeAfterPaid: VisibilityModeAfterPaid;
@@ -128,14 +143,11 @@ type ShoppingNotificationAvailability =
 
 const appStorage = createStorage(AsyncStorage);
 const { multiSet: persistImportTransaction, recoverPendingImportTransaction } = appStorage;
-const ledgerStorage = createLedgerStorage(persistImportTransaction);
+const ledgerStorage = createLedgerStorage(persistImportTransaction,appStorage.replaceDamaged);
 
 const Tab = createBottomTabNavigator();
 const STORAGE_KEY = '@fizrutin/tasks';
 const SETTINGS_STORAGE_KEY = '@fizrutin/settings';
-const SHOPPING_NOTIFICATION_ID_KEY = '@fizrutin/shopping-notification-id';
-const TASK_NOTIFICATION_SCHEMA_STORAGE_KEY = '@fizrutin/task-notification-schema';
-const TASK_NOTIFICATION_SCHEMA_VERSION = 'reappearance-rules-v3';
 const LAST_EXPORT_AT_STORAGE_KEY = '@fizrutin/last-export-at';
 const MAX_IMPORT_TEXT_LENGTH = 20_000_000;
 const AUTOMATIC_BACKUP_CURRENT_FILE = 'fizrutin-automatikus-mentes.json';
@@ -202,8 +214,6 @@ const monthFromLabels = [
 let taskStatusSnapshot: Task[] = [];
 let shoppingNotificationSyncQueue: Promise<void> = Promise.resolve();
 let shoppingNotificationRevision = 0;
-let taskNotificationSyncQueue: Promise<void> = Promise.resolve();
-const taskNotificationRevisions = new Map<string, number>();
 let appStorageWriteQueue: Promise<void> = Promise.resolve();
 let automaticBackupQueue: Promise<string | null> = Promise.resolve(null);
 let cachedBudapestDateFormatter: Intl.DateTimeFormat | undefined;
@@ -234,7 +244,7 @@ function queueAppStorageWrite(operation: () => Promise<void>) {
 
 function queueShoppingNotificationSync(items: ShoppingItem[], active: boolean) {
   const revision = ++shoppingNotificationRevision;
-  const snapshot = items.map((item) => ({ ...item }));
+  const snapshot = items;
   shoppingNotificationSyncQueue = shoppingNotificationSyncQueue
     .catch(() => undefined)
     .then(() => revision === shoppingNotificationRevision
@@ -579,9 +589,15 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
 
 }
 
+// Háttérben a lista pozíciója és mezői megmaradnak, a fa nem épül újra minden leütésre.
+const TabContent = React.memo(({children}:React.PropsWithChildren<{active:boolean}>) => <>{children}</>,
+  (_,next)=>!next.active);
+
+const notificationRules = {getOccurrenceRevealDate, isAnnualTaskPaidForYear, formatAmount};
+
 function App() {
   const { width: viewportWidth } = useWindowDimensions();
-  const calendarColumnWidth = Math.max(280, Math.min(400, viewportWidth - 52));
+  const calendarColumnWidth = Math.max(240, Math.min(400, viewportWidth - 68));
   const [tasks, setTasks] = useState<Task[]>([]);
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
@@ -598,8 +614,20 @@ function App() {
     const current = ledgerRef.current;
     replaceLedger({...current, expenses: update(current.expenses)});
   }, [replaceLedger]);
+  const [receiptChoice, setReceiptChoice] = useState<ReceiptChoice | null>(null);
+  const finishReceipt = (selected?: Ledger) => {
+    setReceiptChoice(null);
+    if (!selected || !receiptChoice || ledgerRef.current !== receiptChoice.before) {
+      showMessage('Közben változott a lista', 'Kérlek, indítsd újra a műveletet.');
+      return;
+    }
+    replaceLedger(selected);
+  };
   const applyStock = useCallback((change: (data: StockData) => StockData, dates?: AssetDates) => {
-    replaceLedger(changeStock(ledgerRef.current, change, dates));
+    let decision: ReceiptChoice | undefined;
+    const next = changeStock(ledgerRef.current, change, dates, c => { decision = c; });
+    if (decision) setReceiptChoice(decision);
+    else replaceLedger(next);
     return true;
   }, [replaceLedger]);
   const applyShopping = useCallback((change: (data: StockData) => StockData) => {
@@ -634,11 +662,15 @@ function App() {
   });
   const previousShoppingTodayKeyRef = useRef(shoppingPurchaseDate);
   const [editingShoppingItemId, setEditingShoppingItemId] = useState<string | null>(null);
+  const editingSnapshot = useRef<ShoppingItem | null>(null);
   const [shoppingSelectionMode, setShoppingSelectionMode] = useState(false);
   const [selectedShoppingIds, setSelectedShoppingIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [storageLoadErrors, setStorageLoadErrors] = useState<string[]>([]);
   const [storageWriteErrors, setStorageWriteErrors] = useState<string[]>([]);
+  const [lastConfirmedAt,setLastConfirmedAt] = useState<string|null>(null);
+  const [recoveryAvailable,setRecoveryAvailable] = useState(false);
+  const importing = useRef(false);
   const [lastExportAt, setLastExportAt] = useState<string | null>(null);
   const [automaticBackupAvailable, setAutomaticBackupAvailable] = useState(false);
   const [lastAutomaticBackupAt, setLastAutomaticBackupAt] = useState<string | null>(null);
@@ -660,10 +692,25 @@ function App() {
   const [coverageStartDate, setCoverageStartDate] = useState('');
   const [coverageEndDate, setCoverageEndDate] = useState('');
   const [allocationMode, setAllocationMode] = useState<Task['allocationMode']>('dueDateOnly');
-  const scrollViewTeendokRef = useRef<ScrollView>(null);
+  const shoppingListRef = useRef<SectionList<ShoppingItem>>(null);
+  const [requestFilter, setRequestFilter] = useState<string>();
+  const [calendarYear,setCalendarYear] = useState(() => getBudapestToday().getFullYear());
+  const [calendarTarget,setCalendarTarget] = useState<string>();
+  const [jumpOpen,setJumpOpen] = useState(false);
+  const [jumpRevision,jump] = useState(0);
+  const selectMonth = useCallback((year:number,month:number,id?:string)=>{
+    setCalendarYear(year);
+    setVisibleCalendarIndex(month);
+    setCalendarTarget(id);
+    setJumpOpen(false);
+    jump(n=>n+1);
+  },[]);
+  const openCalendar = useCallback((date:string,id:string)=>{
+    selectMonth(Number(date.slice(0,4)),Number(date.slice(5,7))-1,id);
+    navigationRef.navigate('Naptár' as never);
+  },[selectMonth]);
   const scrollViewCalendarRef = useRef<ScrollView>(null);
   const pendingNotificationNavigationRef = useRef<'Lista' | 'Teendők' | 'Otthon' | null>(null);
-  const taskNotificationMigrationStartedRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [lastSnapshot, setLastSnapshot] = useState<Task[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
@@ -684,15 +731,25 @@ function App() {
   const [activeTab, setActiveTab] = useState('Teendők');
   const [homeTarget, setHomeTarget] = useState<{route: HomeRoute; revision: number}>({route:{page:'dashboard'},revision:0});
   const homeToday = toLocalDateKey(today.getFullYear(),today.getMonth(),today.getDate());
-  const homeNotifications = useHomeNotifications(home, !loading && storageLoadErrors.length===0, homeToday);
+  const homeNotifications = useHomeNotifications(home, !loading && storageLoadErrors.length===0, homeToday, tasks, notificationRules);
   const openHome = useCallback((route: HomeRoute = {page:'dashboard'}) => {
-    setHomeTarget(prev => ({route, revision: prev.revision+1}));
+    if (route.page!=='dashboard') setHomeTarget(prev => ({route, revision: prev.revision+1}));
     if (navigationRef.isReady()) navigationRef.navigate('Otthon' as never);
     else pendingNotificationNavigationRef.current = 'Otthon';
   }, []);
   const editingRow = editingShoppingItemId ? shoppingItems.find(i=>i.id===editingShoppingItemId) : undefined;
-  const calendarDeadlines = useMemo(() => home.documents.deadlines.filter(d=>!d.archived)
-    .sort((a,b)=>a.due.localeCompare(b.due)), [home.documents.deadlines]);
+  const calendarDeadlines = useMemo(() => {
+    const index = new Map<string,typeof home.documents.deadlines>();
+    if (activeTab !== 'Naptár') return index;
+    for (const d of home.documents.deadlines) {
+      if (d.archived) continue;
+      const month = d.due.slice(0,7);
+      if (!index.has(month)) index.set(month,[]);
+      index.get(month)!.push(d);
+    }
+    for (const list of index.values()) list.sort((a,b)=>a.id===calendarTarget?-1:b.id===calendarTarget?1:a.due.localeCompare(b.due));
+    return index;
+  }, [home.documents.deadlines,calendarTarget,activeTab]);
   const [visibilityModeAfterPaid, setVisibilityModeAfterPaid] = useState<VisibilityModeAfterPaid>('dimInCalendar');
   const [showBackgroundSectionExpanded, setShowBackgroundSectionExpanded] = useState(false);
   const [statisticsBasis, setStatisticsBasis] = useState<StatisticsBasis>('dueDate');
@@ -771,10 +828,12 @@ function App() {
 
   const loadSettings = useCallback(async () => {
     try {
-      const [stored, storedLastExportAt] = await Promise.all([
+      const [stored, storedLastExportAt, confirmed] = await Promise.all([
         appStorage.getItem(SETTINGS_STORAGE_KEY),
         AsyncStorage.getItem(LAST_EXPORT_AT_STORAGE_KEY),
+        AsyncStorage.getItem(externalKey),
       ]);
+      if (confirmed && Number.isFinite(Date.parse(confirmed))) setLastConfirmedAt(confirmed);
       if (storedLastExportAt && Number.isFinite(Date.parse(storedLastExportAt))) {
         setLastExportAt(storedLastExportAt);
       }
@@ -829,13 +888,14 @@ function App() {
   const loadLedger = useCallback(async () => {
     try {
       ledgerStorage.reset();
-      const {rawExpenses,rawShopping,active,home:rawHome} = await readLedgerStorage(appStorage);
+      const {rawExpenses,rawShopping,active,home:rawHome,paged} = await readLedgerStorage(appStorage);
       const expenses = JSON.parse(rawExpenses ?? '[]').map(normalizeImportedExpense);
       const shopping = JSON.parse(rawShopping ?? '[]').map(normalizeShoppingItem);
       if (expenses.includes(null) || shopping.includes(null) || hasDuplicateIds(expenses) ||
           hasDuplicateIds(shopping) || hasDuplicateShoppingPurchaseGroupLinks(expenses) ||
           hasConflictingShoppingPurchaseGroupDates(shopping)) throw new Error('Sérült vagy ismétlődő vásárlás.');
       const home = validateHome(rawHome ?? emptyHome(), shopping, expenses);
+      if (paged) ledgerStorage.hydrate({home,shopping,expenses}, active === 'true');
       replaceLedger({expenses, shopping, home});
       if (active !== null) setShoppingActive(active === 'true');
       storageLoadSucceededRef.current.shopping = true;
@@ -899,6 +959,7 @@ function App() {
     };
     try {
       await queueAppStorageWrite(recoverPendingImportTransaction);
+      setRecoveryAvailable(await appStorage.hasItem(beforeRestoreKey));
     } catch (err) {
       console.warn('Félbemaradt import helyreállítási hibája', err);
       setStorageLoadErrors(['tasks', 'expenses', 'settings', 'shopping']);
@@ -914,68 +975,24 @@ function App() {
   }, [loadAllData]);
 
   useEffect(() => {
-    if (!loading && storageLoadSucceededRef.current.tasks) {
+    if (!loading && !storageLoadErrors.length && storageLoadSucceededRef.current.tasks) {
       void queueAppStorageWrite(() => appStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)))
         .then(() => markStorageWriteSucceeded('tételek'))
         .catch((err) => reportStorageWriteError('tételek', err));
     }
-  }, [tasks, loading, markStorageWriteSucceeded, reportStorageWriteError]);
-
-  useEffect(() => {
-    if (
-      Platform.OS !== 'android' ||
-      loading ||
-      !storageLoadSucceededRef.current.tasks ||
-      taskNotificationMigrationStartedRef.current
-    ) return;
-
-    taskNotificationMigrationStartedRef.current = true;
-    void (async () => {
-      try {
-        const schemaVersion = await appStorage.getItem(TASK_NOTIFICATION_SCHEMA_STORAGE_KEY);
-        if (schemaVersion === TASK_NOTIFICATION_SCHEMA_VERSION) return;
-
-        // Frissítéskor nem kérünk kéretlenül engedélyt. Ha az már adott,
-        // egyszer újraépítjük az ütemezést az aktuális éves szabályokkal.
-        const permission = await Notifications.getPermissionsAsync();
-        if (!permission.granted) return;
-
-        const notificationIdsByTask = new Map<string, string[]>();
-        await Promise.all(tasks.map((task) =>
-          replaceTaskNotifications(task, task.notificationIds ?? [], (notificationIds) => {
-            notificationIdsByTask.set(task.id, notificationIds);
-          })
-        ));
-
-        setTasks((current) => {
-          const reconciled = current.map((task) => {
-            const notificationIds = notificationIdsByTask.get(task.id);
-            return notificationIds ? { ...task, notificationIds } : task;
-          });
-          tasksRef.current = reconciled;
-          return reconciled;
-        });
-
-        await queueAppStorageWrite(() => appStorage.multiSet([
-          [STORAGE_KEY, JSON.stringify(tasksRef.current)],
-          [TASK_NOTIFICATION_SCHEMA_STORAGE_KEY, TASK_NOTIFICATION_SCHEMA_VERSION],
-        ]));
-      } catch (err) {
-        console.warn('Tételértesítések frissítés utáni helyreállítási hibája', err);
-      }
-    })();
-  }, [loading, tasks]);
+  }, [tasks, loading, storageLoadErrors.length, markStorageWriteSucceeded, reportStorageWriteError]);
 
   useEffect(() => {
     if (
       loading ||
+      storageLoadErrors.length > 0 ||
       !storageLoadSucceededRef.current.expenses ||
       !storageLoadSucceededRef.current.shopping
     ) return;
     void queueAppStorageWrite(() => ledgerStorage.write(ledger, shoppingActive))
       .then(() => markStorageWriteSucceeded('költések, bevásárlólista és Otthon'))
       .catch((err) => reportStorageWriteError('költések, bevásárlólista és Otthon', err));
-  }, [ledger, shoppingActive, loading, markStorageWriteSucceeded, reportStorageWriteError]);
+  }, [ledger, shoppingActive, loading, storageLoadErrors.length, markStorageWriteSucceeded, reportStorageWriteError]);
 
   useEffect(() => {
     if (loading || !storageLoadSucceededRef.current.shopping) return;
@@ -986,6 +1003,7 @@ function App() {
   useEffect(() => {
     if (Platform.OS === 'web') return;
     const openNotificationTarget = (target: 'Lista' | 'Teendők') => {
+      if (target === 'Lista') setRequestFilter(undefined);
       if (navigationRef.isReady()) {
         pendingNotificationNavigationRef.current = null;
         navigationRef.navigate(target as never);
@@ -1014,7 +1032,7 @@ function App() {
   }, [openHome]);
 
   useEffect(() => {
-    if (!loading && storageLoadSucceededRef.current.settings) {
+    if (!loading && !storageLoadErrors.length && storageLoadSucceededRef.current.settings) {
       const settings: AppSettings = {
         visibilityModeAfterPaid,
         showBackgroundSectionExpanded: false,
@@ -1031,6 +1049,7 @@ function App() {
     statisticsBasis,
     shoppingActive,
     loading,
+    storageLoadErrors.length,
     paymentSummaryEnabled,
     markStorageWriteSucceeded,
     reportStorageWriteError,
@@ -1065,15 +1084,29 @@ function App() {
       !storageLoadSucceededRef.current.shopping
     ) return;
 
-    const timeout = setTimeout(() => {
+    let stale = false, started = false;
+    const save = () => {
+      if (started || stale) return;
+      started = true;
       const payload = createBackupPayload(tasks, expenses, shoppingItems, {
-        visibilityModeAfterPaid,
-        showBackgroundSectionExpanded: false,
-        statisticsBasis,
-        shoppingActive,
-        paymentSummaryEnabled,
+        visibilityModeAfterPaid, showBackgroundSectionExpanded:false, statisticsBasis, shoppingActive, paymentSummaryEnabled,
       }, home);
-      automaticBackupQueue = automaticBackupQueue.catch(() => null).then(() => writeAutomaticDeviceBackup(payload));
+      automaticBackupQueue = automaticBackupQueue.catch(() => null).then(async () => {
+        if (stale) return null;
+        const uris = getAutomaticBackupUris();
+        if (!uris) return null;
+        await appStorageWriteQueue;
+        const [signature,last,info] = await Promise.all([
+          appStorage.fingerprint([STORAGE_KEY,SETTINGS_STORAGE_KEY,...Object.values(ledgerKeys)]),
+          AsyncStorage.getItem(fingerprintKey), FileSystem.getInfoAsync(uris.current),
+        ]);
+        if (stale || alreadyBackedUp(signature,last,info.exists && info.size > 0,!storageWriteErrors.length)) return null;
+        // A jelző csak sikeres fájlcsere után érvényes. Megszakításkor újrapróbáljuk.
+        await AsyncStorage.removeItem(fingerprintKey);
+        const uri = await writeAutomaticDeviceBackup(payload);
+        if (uri && signature && !stale && !storageWriteErrors.length) await AsyncStorage.setItem(fingerprintKey,signature);
+        return uri;
+      });
       void automaticBackupQueue
         .then((uri) => {
           if (!uri) return;
@@ -1082,9 +1115,10 @@ function App() {
           markStorageWriteSucceeded('automatikus eszközmentés');
         })
         .catch((err) => reportStorageWriteError('automatikus eszközmentés', err));
-    }, 1500);
-
-    return () => clearTimeout(timeout);
+    };
+    const timeout = setTimeout(save, 5000);
+    const sub = AppState.addEventListener('change',state=>{ if (state==='background') save(); });
+    return () => { stale = true; clearTimeout(timeout); sub.remove(); };
   }, [
     expenses,
     home,
@@ -1095,6 +1129,7 @@ function App() {
     shoppingItems,
     statisticsBasis,
     storageLoadErrors.length,
+    storageWriteErrors.length,
     tasks,
     visibilityModeAfterPaid,
     paymentSummaryEnabled,
@@ -1118,7 +1153,12 @@ function App() {
   useEffect(() => {
     void refreshShoppingNotificationAvailability();
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void refreshShoppingNotificationAvailability();
+      if (state === 'active') {
+        void refreshShoppingNotificationAvailability();
+        if (storageLoadSucceededRef.current.shopping) {
+          void queueShoppingNotificationSync(shoppingItemsRef.current, shoppingActiveRef.current).catch(() => undefined);
+        }
+      }
     });
     return () => subscription.remove();
   }, [refreshShoppingNotificationAvailability]);
@@ -1147,7 +1187,7 @@ function App() {
       return;
     }
     const amount = parsedAmount !== undefined ? Math.round(parsedAmount) : undefined;
-    if (amount !== undefined && amount < 1) {
+    if (amount !== undefined && (!Number.isSafeInteger(amount) || amount < 1)) {
       Alert.alert('Érvénytelen összeg', 'Az ár legalább 1 Ft legyen, vagy hagyd üresen.');
       return;
     }
@@ -1160,6 +1200,10 @@ function App() {
     if (editingShoppingItemId) {
       if (!editingItem) return showMessage('A tétel megváltozott', 'Nyisd meg újra a bevásárlólistát.');
       if (!applyShopping(data => {
+        if (editingSnapshot.current !== data.shopping.find(i => i.id === editingShoppingItemId)) {
+          throw new Error('A tétel közben megváltozott. Nyisd meg újra szerkesztésre.');
+        }
+        if (editingItem.completed) assertPurchaseDay(editedPurchaseDate);
         if (editingItem.procurementId && !editingItem.completed) {
           const quantity = parseQuantity(shoppingQuantity, editingItem.stockUnit!);
           if (quantity !== editingItem.stockQuantity) data = resizeShopping(data, editingShoppingItemId, quantity);
@@ -1201,7 +1245,9 @@ function App() {
   }, [applyShopping, editingShoppingItemId, requestShoppingNotificationAccess, shoppingActive, shoppingAmount, shoppingCategory, shoppingItems, shoppingNote, shoppingPurchaseDate, shoppingQuantity, shoppingTitle]);
 
   const editShoppingItem = useCallback((item: ShoppingItem) => {
+    shoppingListRef.current?.getScrollResponder()?.scrollTo({y:0,animated:false});
     setEditingShoppingItemId(item.id);
+    editingSnapshot.current = item;
     setShoppingTitle(item.title);
     setShoppingQuantity(item.stockQuantity !== undefined ? String(item.stockQuantity).replace('.', ',') : item.quantity ?? '');
     setShoppingNote(item.note ?? '');
@@ -1232,10 +1278,8 @@ function App() {
       Alert.alert('Érvénytelen vásárlási dátum', 'A dátum formátuma ÉÉÉÉ-HH-NN legyen.');
       return;
     }
-    if (editingShoppingItemId && ids.includes(editingShoppingItemId)) {
-      cancelShoppingItemEdit();
-    }
     if (!applyShopping(data => completeShopping(data, ids, purchasedOn))) return;
+    if (editingShoppingItemId && ids.includes(editingShoppingItemId)) cancelShoppingItemEdit();
     setSelectedShoppingIds(new Set());
     setShoppingSelectionMode(false);
     setShoppingPurchaseDate(dayKey());
@@ -1611,15 +1655,6 @@ function App() {
           autoRenew: updatedTask.autoRenew,
         };
       }));
-      void replaceTaskNotifications(
-        updatedTask,
-        sourceTask.notificationIds ?? [],
-        (notificationIds) => {
-          setTasks((current) => current.map((task) =>
-            task.id === updatedTask.id ? { ...task, notificationIds } : task
-          ));
-        }
-      );
     } else {
       const newTask = normalizeTask({
         ...editableFields,
@@ -1638,16 +1673,12 @@ function App() {
         deletedOccurrences: {},
       });
       setTasks((current) => [newTask, ...current]);
-      void replaceTaskNotifications(newTask, [], (notificationIds) => {
-        setTasks((current) => current.map((task) =>
-          task.id === newTask.id ? { ...task, notificationIds } : task
-        ));
-      });
     }
+    void homeNotifications.requestTaskAccess();
 
     setShowAddModal(false);
     resetTaskForm();
-  }, [
+  }, [homeNotifications.requestTaskAccess,
     allocationMode,
     amount,
     annualVisibleFromMonth,
@@ -1703,15 +1734,6 @@ function App() {
         current.map((task) => task.id === id ? updatedTask : task)
       );
       if (!currentPaidState) setShowBackgroundSectionExpanded(false);
-      void replaceTaskNotifications(
-        updatedTask,
-        sourceTask.notificationIds ?? [],
-        (notificationIds) => {
-          setTasks((current) => current.map((task) =>
-            task.id === updatedTask.id ? { ...task, notificationIds } : task
-          ));
-        }
-      );
     },
     [tasks]
   );
@@ -1720,10 +1742,6 @@ function App() {
     (id: string) => {
       setLastSnapshot(tasks);
       const removedTasks = tasks.filter((task) => task.id === id || task.parentTaskId === id);
-      removedTasks.forEach((task) => {
-        invalidateTaskNotificationSync(task.id);
-        void cancelTaskNotifications(task.notificationIds ?? [], task.id);
-      });
       setTasks((prev) => prev.filter((t) => t.id !== id && t.parentTaskId !== id));
       if (editingTaskId === id || tasks.some((task) => task.id === editingTaskId && task.parentTaskId === id)) {
         setShowAddModal(false);
@@ -1779,15 +1797,6 @@ function App() {
       setTasks((current) => current.map((task) =>
         task.id === id ? updatedTask : task
       ));
-      void replaceTaskNotifications(
-        updatedTask,
-        sourceTask.notificationIds ?? [],
-        (notificationIds) => {
-          setTasks((current) => current.map((task) =>
-            task.id === updatedTask.id ? { ...task, notificationIds } : task
-          ));
-        }
-      );
     },
     [tasks]
   );
@@ -1858,35 +1867,9 @@ function App() {
   const undoLast = useCallback(() => {
     if (!lastSnapshot) return;
 
-    const restoredTasks = normalizeTasks(lastSnapshot);
-    const currentById = new Map(tasks.map((task) => [task.id, task] as const));
-    const restoredIds = new Set(restoredTasks.map((task) => task.id));
-
-    tasks.forEach((task) => {
-      if (restoredIds.has(task.id)) return;
-      invalidateTaskNotificationSync(task.id);
-      void cancelTaskNotifications(task.notificationIds ?? [], task.id);
-    });
-
-    const restoredWithCurrentNotificationIds = restoredTasks.map((task) => ({
-      ...task,
-      notificationIds: currentById.get(task.id)?.notificationIds ?? [],
-    }));
-    setTasks(restoredWithCurrentNotificationIds);
+    setTasks(normalizeTasks(lastSnapshot));
     setLastSnapshot(null);
-
-    restoredWithCurrentNotificationIds.forEach((task) => {
-      void replaceTaskNotifications(
-        task,
-        task.notificationIds ?? [],
-        (notificationIds) => {
-          setTasks((current) => current.map((candidate) =>
-            candidate.id === task.id ? { ...candidate, notificationIds } : candidate
-          ));
-        }
-      );
-    });
-  }, [lastSnapshot, tasks]);
+  }, [lastSnapshot]);
 
   const formatDateInput = (text: string): string => {
     // Csak számjegyek maradnak
@@ -2145,6 +2128,10 @@ function App() {
       setExpenseError('A dátum formátuma ÉÉÉÉ-HH-NN legyen.');
       return;
     }
+    if (parsedDate > dayKey() && expenses.find(e=>e.id===editingExpenseId)?.purchasedAt !== parsedDate) {
+      setExpenseError('A tényleges vásárlás dátuma nem lehet jövőbeli.');
+      return;
+    }
     if (expenseShoppingPurchaseGroupId) {
       const linkedGroup = buildShoppingPurchaseGroups(shoppingItems)
         .find((group) => group.id === expenseShoppingPurchaseGroupId);
@@ -2175,6 +2162,8 @@ function App() {
       source: expenseSource,
       receiptCode,
       shoppingPurchaseGroupId: expenseShoppingPurchaseGroupId,
+      pendingReceipt: expenses.find(e => e.id === editingExpenseId &&
+        e.shoppingPurchaseGroupId === expenseShoppingPurchaseGroupId)?.pendingReceipt,
     };
     expenseSaveInProgressRef.current = true;
     setExpenses((current) => {
@@ -2207,34 +2196,18 @@ function App() {
 
   const handleReceiptCode = useCallback(({ data }: { data: string }) => {
     const parsed = parseReceiptCode(data);
-    const currentDate = getBudapestToday();
-    const inferredDate = parsed.date ?? toLocalDateKey(
-      currentDate.getFullYear(),
-      currentDate.getMonth(),
-      currentDate.getDate()
-    );
-    const matchingGroupId = findMatchingShoppingPurchaseGroupId(
-      shoppingItems,
-      expenses,
-      parsed.amount,
-      inferredDate
-    );
     resetExpenseForm();
     setReceiptCode(data);
     setExpenseSource('qr');
     if (parsed.amount !== undefined) setExpenseAmount(String(parsed.amount));
     if (parsed.merchant) setExpenseMerchant(parsed.merchant);
     if (parsed.date) setExpenseDate(parsed.date);
-    if (matchingGroupId) {
-      setExpenseShoppingPurchaseGroupId(matchingGroupId);
-      setExpenseDate(inferredDate);
-    }
     setShowReceiptScanner(false);
     setShowExpenseModal(true);
     if (parsed.amount === undefined) {
       setExpenseError('A kódot beolvastam, de az összeg nem volt biztonságosan felismerhető. Ellenőrizd a blokk végösszegét.');
     }
-  }, [expenses, resetExpenseForm, shoppingItems]);
+  }, [resetExpenseForm]);
 
   const handleReceiptText = useCallback(() => {
     const parsed = parseReceiptText(receiptTextInput);
@@ -2242,33 +2215,17 @@ function App() {
       setReceiptTextError('Nem találtam biztos végösszeget. Keresd meg az ÖSSZESEN sort, vagy írd be kézzel a költésnél.');
       return;
     }
-    const currentDate = getBudapestToday();
-    const inferredDate = parsed.date ?? toLocalDateKey(
-      currentDate.getFullYear(),
-      currentDate.getMonth(),
-      currentDate.getDate()
-    );
-    const matchingGroupId = findMatchingShoppingPurchaseGroupId(
-      shoppingItems,
-      expenses,
-      parsed.amount,
-      inferredDate
-    );
     resetExpenseForm();
     setExpenseSource('ocr');
     setExpenseAmount(String(parsed.amount));
     setExpenseMerchant(parsed.merchant ?? 'Nyugtás vásárlás');
     if (parsed.date) setExpenseDate(parsed.date);
-    if (matchingGroupId) {
-      setExpenseShoppingPurchaseGroupId(matchingGroupId);
-      setExpenseDate(inferredDate);
-    }
     setExpenseNote('Nyugtaszövegből előkészítve');
     setReceiptTextInput('');
     setReceiptTextError(null);
     setShowReceiptTextModal(false);
     setShowExpenseModal(true);
-  }, [expenses, receiptTextInput, resetExpenseForm, shoppingItems]);
+  }, [receiptTextInput, resetExpenseForm]);
 
   const currentMonthExpenseTotal = useMemo(() => {
     const monthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
@@ -2290,8 +2247,10 @@ function App() {
     return linked;
   }, [expenses]);
 
+  const inCalendar = activeTab === 'Naptár';
   const shoppingPurchaseGroupsByMonth = useMemo(() => {
     const indexed = new Map<string, ShoppingPurchaseGroup[]>();
+    if (!inCalendar) return indexed;
     shoppingPurchaseGroups.forEach((group) => {
       const linkedExpense = linkedExpenseByShoppingPurchaseGroupId.get(group.id);
       const monthKey = (linkedExpense?.purchasedAt ?? group.purchasedOn).slice(0, 7);
@@ -2300,10 +2259,11 @@ function App() {
       else indexed.set(monthKey, [group]);
     });
     return indexed;
-  }, [linkedExpenseByShoppingPurchaseGroupId, shoppingPurchaseGroups]);
+  }, [inCalendar, linkedExpenseByShoppingPurchaseGroupId, shoppingPurchaseGroups]);
 
   const expensesByMonth = useMemo(() => {
     const indexed = new Map<string, Expense[]>();
+    if (!inCalendar) return indexed;
     expenses.forEach((expense) => {
       const monthKey = expense.purchasedAt.slice(0, 7);
       const monthExpenses = indexed.get(monthKey);
@@ -2311,9 +2271,10 @@ function App() {
       else indexed.set(monthKey, [expense]);
     });
     return indexed;
-  }, [expenses]);
+  }, [expenses,inCalendar]);
 
   const linkableShoppingPurchaseGroups = useMemo(() => {
+    if (!showExpenseModal) return [];
     const candidates = shoppingPurchaseGroups.filter((group) => {
       const linkedExpense = linkedExpenseByShoppingPurchaseGroupId.get(group.id);
       return linkedExpense === undefined || linkedExpense.id === editingExpenseId;
@@ -2334,7 +2295,7 @@ function App() {
     return selected && !visible.some((group) => group.id === selected.id)
       ? [...visible, selected]
       : visible;
-  }, [editingExpenseId, expenseDate, expenseShoppingPurchaseGroupId, linkedExpenseByShoppingPurchaseGroupId, shoppingPurchaseGroups]);
+  }, [showExpenseModal,editingExpenseId, expenseDate, expenseShoppingPurchaseGroupId, linkedExpenseByShoppingPurchaseGroupId, shoppingPurchaseGroups]);
 
   const currentMonthShoppingTotal = useMemo(() => {
     const monthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
@@ -2347,10 +2308,10 @@ function App() {
   }, [linkedExpenseByShoppingPurchaseGroupId, shoppingPurchaseGroups, today]);
 
   const filteredExpenses = useMemo(() => {
-    const query = expenseSearch.trim().toLocaleLowerCase('hu');
+    const query = plain(expenseSearch);
     return expenses.filter((expense) => {
       const matchesCategory = expenseCategoryFilter === 'mind' || expense.category === expenseCategoryFilter;
-      const haystack = `${expense.merchant} ${expense.note ?? ''}`.toLocaleLowerCase('hu');
+      const haystack = plain(`${expense.merchant} ${expense.note ?? ''}`);
       return matchesCategory && (!query || haystack.includes(query));
     });
   }, [expenseCategoryFilter, expenseSearch, expenses]);
@@ -2359,8 +2320,20 @@ function App() {
     return calculateMonthlyBillSummary(tasks, today.getFullYear(), today.getMonth());
   }, [tasks, today]);
 
-  const openShoppingItems = useMemo(() => shoppingItems.filter((item) => !item.completed), [shoppingItems]);
-  const completedShoppingItems = useMemo(() => shoppingItems.filter((item) => item.completed), [shoppingItems]);
+  const shoppingSections = useMemo(() => {
+    const open: ShoppingItem[] = [], done: ShoppingItem[] = [];
+    for (const item of shoppingItems) {
+      if (!requestFilter || item.procurementId === requestFilter) (item.completed ? done : open).push(item);
+    }
+    return [{key:'open',data:open},{key:'done',data:done}];
+  }, [shoppingItems,requestFilter]);
+  const [{data:openShoppingItems},{data:completedShoppingItems}] = shoppingSections;
+  const openShopping = useCallback((id?:string) => {
+    cancelShoppingSelection();
+    if (editingShoppingItemId && id && editingRow?.procurementId!==id) cancelShoppingItemEdit();
+    setRequestFilter(id);
+    navigationRef.navigate('Lista' as never);
+  },[cancelShoppingSelection,cancelShoppingItemEdit,editingShoppingItemId,editingRow]);
 
   const taskDashboard = useMemo(() => {
     const late = activeTeendokEntries.filter((entry) => entry.activityStatus === 'late');
@@ -2375,10 +2348,12 @@ function App() {
     };
   }, [activeTeendokEntries]);
 
-  const parsedLastExportAt = lastExportAt ? Date.parse(lastExportAt) : Number.NaN;
-  const externalBackupReminderDue = Platform.OS !== 'web' && (
-    !Number.isFinite(parsedLastExportAt) || Date.now() - parsedLastExportAt >= 90 * 24 * 60 * 60 * 1000
-  );
+  const externalBackupReminderDue = Platform.OS !== 'web' && needsExternalCopy(lastConfirmedAt);
+  const confirmExport = useCallback(async (stamp:string) => {
+    try {
+      setLastConfirmedAt(await confirmExternalCopy(stamp,(key,value)=>AsyncStorage.setItem(key,value)));
+    } catch { showMessage('Sikertelen megerősítés','Nem sikerült rögzíteni a külső másolat dátumát.'); }
+  },[]);
 
   const parsedPendingPaymentAmount = amountInput.trim() ? Number(amountInput) : undefined;
   const pendingPaymentAmountInvalid = parsedPendingPaymentAmount !== undefined && (
@@ -2480,13 +2455,24 @@ function App() {
       shoppingActive: nextShoppingActive,
     };
 
+    if (importing.current || ledgerRef.current !== ledger || tasksRef.current !== tasks) {
+      throw new Error('Az adatok közben megváltoztak.');
+    }
+    importing.current = true;
     setLoading(true);
     try {
+      const extra: [string,string][] = [];
+      if (storageLoadErrors.length === 0) {
+        const originalSettings = {visibilityModeAfterPaid, showBackgroundSectionExpanded:false, statisticsBasis, shoppingActive, paymentSummaryEnabled};
+        extra.push(recoveryEntry(createBackupPayload(tasks,expenses,shoppingItems,originalSettings,ledger.home),
+          value=>parseBackup(value,originalSettings,ledger),MAX_IMPORT_TEXT_LENGTH));
+      }
       const nextLedger = {home: importedHome, expenses: nextExpenses, shopping: nextShoppingList};
       await queueAppStorageWrite(() => ledgerStorage.write(nextLedger, nextShoppingActive, [
+        ...extra,
         [STORAGE_KEY, JSON.stringify(localTasks)],
         [SETTINGS_STORAGE_KEY, JSON.stringify(persistedSettings)],
-      ]));
+      ],storageLoadErrors.length>0));
 
       storageLoadSucceededRef.current = {
         tasks: true,
@@ -2495,6 +2481,10 @@ function App() {
         shopping: true,
       };
       setStorageLoadErrors([]);
+      setRecoveryAvailable(extra.length > 0);
+      setRequestFilter(undefined);
+      setReceiptChoice(null);
+      setHomeTarget(prev=>({route:{page:'dashboard'},revision:prev.revision+1}));
       setLastSnapshot(null);
       tasksRef.current = localTasks;
       setTasks(localTasks);
@@ -2534,37 +2524,20 @@ function App() {
       setExpandedGroups((current) => new Set(
         Array.from(current).filter((key) => !key.startsWith('shopping:'))
       ));
-      try {
-        await Promise.all(tasks.map((task) => {
-          invalidateTaskNotificationSync(task.id);
-          return cancelTaskNotifications(task.notificationIds ?? [], task.id);
-        }));
-        const scheduled = await Promise.all(localTasks.map(async (task) => ({
-          taskId: task.id,
-          notificationIds: await scheduleTaskNotifications(task),
-        })));
-        const notificationIdsByTask = new Map(
-          scheduled.map((item) => [item.taskId, item.notificationIds] as const)
-        );
-        const scheduledTasks = localTasks.map((task) => ({
-          ...task,
-          notificationIds: notificationIdsByTask.get(task.id) ?? [],
-        }));
-        // Az adatcsere már megtörtént; az értesítések hibája nem adatvesztés.
-        await queueAppStorageWrite(() => appStorage.setItem(STORAGE_KEY, JSON.stringify(scheduledTasks)));
-        tasksRef.current = scheduledTasks;
-        setTasks(scheduledTasks);
-      } catch (error) {
-        console.warn('Az import utáni értesítésfrissítés nem teljes.', error);
-        showMessage('Az adatok visszaálltak', 'A fizetési értesítések egy részét ellenőrizni kell.');
-      }
-    } finally { setLoading(false); }
-  }, [expenses, replaceLedger, resetExpenseForm, resetTaskForm, shoppingActive, shoppingItems, tasks]);
+    } finally { importing.current=false; setLoading(false); }
+  }, [expenses, replaceLedger, resetExpenseForm, resetTaskForm, shoppingActive, shoppingItems, tasks,ledger,
+    storageLoadErrors.length,visibilityModeAfterPaid,statisticsBasis,paymentSummaryEnabled]);
 
   const importBackupPayload = useCallback(async (
     payload: unknown,
     options?: { requireConfirmation?: boolean; onImported?: () => void; showErrorAlerts?: boolean }
   ): Promise<boolean> => {
+    const damaged = storageLoadErrors.length > 0;
+    const version = (payload as {version?: number} | null)?.version ?? 1;
+    if (damaged && (!Number.isInteger(version) || version < 5)) {
+      showMessage('Hiányos mentés','Sérült helyi állapotból csak teljes mentést lehet visszaállítani.');
+      return false;
+    }
     let backup: ParsedBackupPayload;
     try {
       backup = parseBackup(payload, {
@@ -2589,9 +2562,10 @@ function App() {
       }
     };
     if (!options?.requireConfirmation) return run();
-    const version = (payload as {version?: number}).version ?? 1;
     const warning = [
-      'A jelenlegi adatok felülírása',
+      'A jelenlegi adatok felülírása · v'+version,
+      damaged ? 'A hibás adatok csak nyers formában maradnak meg, az appból nem állíthatók vissza. A helyreállítás az ép részeket is lecseréli!'
+        : 'A csere előtt ellenőrzött helyi másolat készül. Az utolsó import előtti állapot a Beállításokból visszaállítható. A korábbi ilyen másolat helyére kerül.',
       '• Tételek: ' + backup.tasks.length,
       '• Költések: ' + (backup.expenses?.length ?? 'változatlan'),
       '• Listaelemek: ' + (backup.shoppingList?.length ?? 'változatlan'),
@@ -2609,7 +2583,17 @@ function App() {
       {text:'Mégse', style:'cancel'}, {text:'Import', style:'destructive', onPress: () => void run()},
     ]);
     return true;
-  }, [applyImportedBackup, shoppingActive, statisticsBasis, paymentSummaryEnabled, visibilityModeAfterPaid]);
+  }, [applyImportedBackup, shoppingActive, statisticsBasis, paymentSummaryEnabled, visibilityModeAfterPaid,storageLoadErrors.length]);
+
+  const restorePrior = useCallback(async () => {
+    try {
+      const raw = await appStorage.getItem(beforeRestoreKey);
+      if (!raw || raw.length>MAX_IMPORT_TEXT_LENGTH) throw new Error();
+      const saved = JSON.parse(raw);
+      if (saved?.version !== 10) throw new Error();
+      await importBackupPayload(saved,{requireConfirmation:true});
+    } catch { showMessage('Nem történt visszaállítás','A korábbi másolat hiányzik vagy sérült.'); }
+  },[importBackupPayload]);
 
   const restoreAutomaticDeviceBackup = useCallback(async () => {
     try {
@@ -2673,6 +2657,10 @@ function App() {
           mimeType: 'application/json',
           dialogTitle: 'FizRutin export megosztása',
         });
+        Alert.alert('Ellenőrizted a külső másolatot?', 'Csak akkor erősítsd meg, ha a fájlt a telefonon kívül is megtalálod. A megosztás bezárása önmagában nem jelent mentést.',[
+          {text:'Még nem',style:'cancel'},
+          {text:'Igen, megvan',onPress:()=>void confirmExport(payload.exportedAt)},
+        ],{cancelable:true});
       } else {
         Alert.alert('Siker', `Export kész: ${fileUri}`);
       }
@@ -2680,7 +2668,7 @@ function App() {
       console.warn('Export hiba', err);
       showMessage('Hiba', 'Nem sikerült az exportálás.');
     }
-  }, [tasks, home, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive, paymentSummaryEnabled]);
+  }, [tasks, home, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive, paymentSummaryEnabled,confirmExport]);
 
   const importAppData = useCallback(async () => {
     try {
@@ -2834,7 +2822,7 @@ function App() {
         const occurrenceKey = toLocalDateKey(y, m, day);
         paidByMonth[monthKey] = true;
         paidByOccurrence[occurrenceKey] = true;
-        paidAmounts[occurrenceKey] = monthlyAmount;
+        paidAmounts[occurrenceKey] = periodInstallment(totalAmount, monthsDiff, (y - startYear) * 12 + m - startMonth);
         paidAtByOccurrence[occurrenceKey] = paidAt;
       }
     }
@@ -2881,24 +2869,19 @@ function App() {
     return tasks.filter((t) => t.id === selectedTask.parentTaskId || t.parentTaskId === selectedTask.parentTaskId || t.id === selectedTask.id);
   }, [selectedTask, tasks]);
 
-  const calendarMonths = useMemo(() => {
-    const currentYear = today.getFullYear();
-    // Mindig az aktuális év januárjától a következő év decemberéig mutatjuk a naptárat.
-    // Példa: 2026.02.27 esetén 2026.01 - 2027.12.
-    const start = new Date(currentYear, 0, 1);
-    const end = new Date(currentYear + 1, 11, 1);
-    const list: { year: number; month: number; label: string }[] = [];
-
-    for (let dt = new Date(start); dt <= end; dt = new Date(dt.getFullYear(), dt.getMonth() + 1, 1)) {
-      list.push({
-        year: dt.getFullYear(),
-        month: dt.getMonth(),
-        label: `${dt.getFullYear()}. ${months[dt.getMonth()]}`,
-      });
-    }
-
-    return list;
-  }, [today]);
+  const calendarMonths = useMemo(() => Array.from({length:calendarYear===9999 ? 12 : 24},(_,i) => {
+    const year = calendarYear + Math.floor(i/12), month = i%12;
+    return {year,month,label:year+'. '+months[month]};
+  }),[calendarYear]);
+  const calendarIndexRef = useRef(visibleCalendarIndex);
+  calendarIndexRef.current = visibleCalendarIndex;
+  useEffect(()=>{
+    if (activeTab !== 'Naptár') return;
+    const frame = requestAnimationFrame(()=>scrollViewCalendarRef.current?.scrollTo({
+      x:calendarIndexRef.current*(calendarColumnWidth+16),animated:false,
+    }));
+    return ()=>cancelAnimationFrame(frame);
+  },[activeTab,calendarColumnWidth,jumpRevision]);
 
   const renderScreenHeader = (
     iconName: React.ComponentProps<typeof MaterialCommunityIcons>['name'],
@@ -3187,7 +3170,7 @@ function App() {
           <View style={styles.shoppingItemMetaWrap}>
             {item.procurementId ? (
               <TouchableOpacity style={styles.shoppingMetaChip} accessibilityRole="button"
-                onPress={()=>openHome({page:'requests',focusId:item.procurementId})}>
+                onPress={event=>{event.stopPropagation();openHome({page:'requests',focusId:item.procurementId});}}>
                 <MaterialCommunityIcons name="cart-outline" size={14} color={colors.accent}/>
                 <Text style={styles.shoppingMetaText}>Beszerzés ›</Text>
               </TouchableOpacity>
@@ -3380,6 +3363,9 @@ function App() {
               <Text style={styles.chipText}>Automatikus eszközmentés visszaállítása</Text>
             </TouchableOpacity>
           ) : null}
+          {recoveryAvailable && <TouchableOpacity style={styles.chip} onPress={restorePrior}>
+            <Text style={styles.chipText}>Import előtti állapot visszaállítása</Text>
+          </TouchableOpacity>}
           <Text style={styles.storageErrorHint}>
             Ha a hiba ismétlődik, ne töröld az app adatait; próbálj visszaállítani egy korábbi FizRutin-exportot.
           </Text>
@@ -3424,15 +3410,15 @@ function App() {
         </TouchableOpacity>
       ) : null}
       <Tab.Navigator
+        backBehavior="history"
         detachInactiveScreens
         screenListeners={({ route }) => ({
           focus: () => setActiveTab(route.name),
         })}
         screenOptions={({ route }) => ({
           headerShown: false,
-          unmountOnBlur: true,
           tabBarHideOnKeyboard: true,
-          sceneStyle: styles.scene,
+          sceneStyle: [styles.scene, route.name!==activeTab && {opacity:0}],
           tabBarStyle: styles.tabBar,
           tabBarActiveTintColor: colors.accent,
           tabBarInactiveTintColor: colors.muted,
@@ -3459,15 +3445,10 @@ function App() {
       >
         <Tab.Screen name="Teendők">
           {() => {
-            useFocusEffect(
-              useCallback(() => {
-                scrollViewTeendokRef.current?.scrollTo({ y: 0, animated: true });
-              }, [])
-            );
-            if (activeTab !== 'Teendők') return null;
             return (
+            <TabContent active={activeTab==='Teendők'}>
             <SafeAreaView style={styles.container}>
-              <ScrollView contentContainerStyle={styles.scroll} ref={scrollViewTeendokRef}>
+              <ScrollView contentContainerStyle={styles.scroll}>
                 {renderScreenHeader(
                   'check-circle-outline',
                   'Teendők',
@@ -3571,6 +3552,7 @@ function App() {
                 ) : null}
               </ScrollView>
             </SafeAreaView>
+            </TabContent>
             );
           }}
         </Tab.Screen>
@@ -3586,24 +3568,6 @@ function App() {
               );
               setVisibleCalendarIndex((current) => current === nextIndex ? current : nextIndex);
             };
-            useFocusEffect(
-              useCallback(() => {
-                // Az aktuális hónapra görgetünk
-                setTimeout(() => {
-                  const currentMonthIdx = calendarMonths.findIndex(
-                    (m) => m.year === today.getFullYear() && m.month === today.getMonth()
-                  );
-                  if (currentMonthIdx >= 0 && scrollViewCalendarRef.current) {
-                    setVisibleCalendarIndex(currentMonthIdx);
-                    // A telefon szélességéhez igazított hónapkártya + 16 px rés.
-                    scrollViewCalendarRef.current.scrollTo({
-                      x: currentMonthIdx * (calendarColumnWidth + 16),
-                      animated: true,
-                    });
-                  }
-                }, 100);
-              }, [calendarColumnWidth, calendarMonths, today])
-            );
             if (activeTab !== 'Naptár') return null;
             return (
               <SafeAreaView style={styles.container}>
@@ -3613,6 +3577,11 @@ function App() {
                     'Naptár',
                     'Havi kötelezettségek, vásárlások és költések'
                   )}
+                  <TouchableOpacity style={styles.chip} onPress={()=>setJumpOpen(true)}>
+                    <Text style={styles.chipText}>{calendarMonths[visibleCalendarIndex]?.label} · Év és hónap választása</Text>
+                  </TouchableOpacity>
+                  {jumpOpen && <CalendarJump year={calendarMonths[visibleCalendarIndex]?.year ?? calendarYear}
+                    today={today} months={months} close={()=>setJumpOpen(false)} select={selectMonth}/>}
                 </View>
                 <ScrollView
                   horizontal
@@ -3624,6 +3593,7 @@ function App() {
                   disableIntervalMomentum
                   showsHorizontalScrollIndicator={false}
                   removeClippedSubviews={Platform.OS === 'android'}
+                  onScroll={Platform.OS==='web' ? event=>updateVisibleCalendarIndex(event.nativeEvent.contentOffset.x) : undefined}
                   onMomentumScrollEnd={(event) => updateVisibleCalendarIndex(event.nativeEvent.contentOffset.x)}
                   onScrollEndDrag={(event) => updateVisibleCalendarIndex(event.nativeEvent.contentOffset.x)}
                   ref={scrollViewCalendarRef}
@@ -3644,10 +3614,6 @@ function App() {
                         </View>
                       );
                     }
-                    const currentIdx = today.getFullYear() * 12 + today.getMonth();
-                    const horizonIdx = (today.getFullYear() + 1) * 12 + 11; // következő év vége
-                    const monthIdx = m.year * 12 + m.month;
-
                     const monthKey = toMonthKey(m.year, m.month);
                     const monthShoppingPurchaseGroups = shoppingPurchaseGroupsByMonth.get(monthKey) ?? [];
                     const monthShoppingPurchaseGroupIds = new Set(
@@ -3659,7 +3625,7 @@ function App() {
                         : sum + (group.totalAmount ?? 0),
                       0
                     );
-                    const monthDeadlines = calendarDeadlines.filter(d=>d.due.slice(0,7)===monthKey);
+                    const monthDeadlines = calendarDeadlines.get(monthKey) ?? [];
                     const monthExpenses = expensesByMonth.get(monthKey) ?? [];
                     const monthRecordedExpenseAmount = monthExpenses
                       .reduce((sum, expense) => sum + expense.amount, 0);
@@ -3668,129 +3634,15 @@ function App() {
                       !monthShoppingPurchaseGroupIds.has(expense.shoppingPurchaseGroupId)
                     );
 
-                    // Közvetlenül az adott hónapra ugrunk, így régi napi/heti tételeknél
-                    // sem kell a kezdődátumtól több ezer napot végiglépkedni.
-                    const recurringTaskOccurrences: Task[] = [];
-                    tasks.forEach((t) => {
-                      if (
-                        (t.recurrence !== 'napi' && t.recurrence !== 'heti') ||
-                        !t.dueDay ||
-                        t.dueYear === undefined
-                      ) return;
-
-                      getTaskOccurrenceDatesInMonth(t, m.year, m.month).forEach((occurrenceDate) => {
-                        const occurrenceDay = occurrenceDate.getDate();
-                        const occurrenceKey = toLocalDateKey(m.year, m.month, occurrenceDay);
-                        if (isOccurrenceDeleted(t, occurrenceKey)) return;
-                        recurringTaskOccurrences.push({
-                          ...t,
-                          dueDay: occurrenceDay,
-                          paid: isOccurrencePaid(t, occurrenceKey, m.year, m.month),
-                          id: `${t.id}-${occurrenceKey}`,
-                          parentTaskId: t.id,
-                        });
-                      });
+                    const items = tasks.flatMap(task => {
+                      if (task.parentTaskId && !validTaskIds.has(task.parentTaskId)) return [];
+                      return calendarOccurrences(
+                        task, m.year, m.month, today, getAnnualCalendarOccurrenceYear,
+                        taskChildrenByParentId.get(task.id)
+                      );
                     });
-
-                    const items = tasks
-                      .filter((t) => {
-                        // Árva gyerekeket rejtsük el, ha a szülő már nincs
-                        if (t.parentTaskId && !validTaskIds.has(t.parentTaskId)) return false;
-                        const taskYear = getTaskYear(t, today);
-                        const taskMonthIdx = m.year * 12 + m.month;
-                        const startIdx = (t.dueYear ?? taskYear) * 12 + t.dueMonth;
-
-                        // Napi és heti ismétlődés: külön kezeljük
-                        if (t.recurrence === 'napi' || t.recurrence === 'heti') return false;
-
-                        // Ha van intervallum gyerek, ami lefedi ezt a hónapot, rejtsük el az alaptételt
-                        if (!t.parentTaskId && t.recurrence === 'havi') {
-                          const hasCoveringChild = getCoveringPeriodChildren(
-                            taskChildrenByParentId.get(t.id) ?? [],
-                            t,
-                            m.year,
-                            m.month
-                          ).length > 0;
-                          if (hasCoveringChild) return false;
-                        }
-                        // Havi előfizetés: a kezdő dátumtól minden hónapban jelenjen meg
-                        if (t.recurrence === 'havi') {
-                          const endIdx =
-                            t.endDueMonth !== undefined
-                              ? (t.endDueYear ?? (t.dueYear ?? taskYear)) * 12 + t.endDueMonth
-                              : horizonIdx;
-                          return taskMonthIdx >= startIdx && taskMonthIdx <= endIdx;
-                        }
-
-                        // Éves tétel: az újramegjelenési szabály kezdetétől,
-                        // rendezés nélkül pedig az esedékesség után is látható.
-                        if (t.recurrence === 'éves') {
-                          return getAnnualCalendarOccurrenceYear(t, m.year, m.month, today) !== null;
-                        }
-
-                        // Negyedéves és féléves: ha elmaradás van, jelenjenek meg folyamatosan a következő ciklusig.
-                        if (t.recurrence && ['negyedéves', 'féléves'].includes(t.recurrence)) {
-                          const increment = t.recurrence === 'negyedéves' ? 3 : 6;
-
-                          // Ellenőrizzük minden esedékességet a kezdőtől a horizontig
-                          for (let idx = startIdx; idx <= horizonIdx; idx += increment) {
-                            const dueY = Math.floor(idx / 12);
-                            const dueM = idx % 12;
-                            const key = getTaskOccurrenceKey(t, dueY, dueM);
-                            const isPaid = isOccurrencePaid(t, key, dueY, dueM);
-
-                            // Megvizsgáljuk, hogy a jelenlegi hónap (taskMonthIdx) ebbe az esedékességi periódusba tartozik-e
-                            const nextDueIdx = idx + increment;
-                            const showUntilIdx = nextDueIdx;
-
-                            if (taskMonthIdx >= idx && taskMonthIdx < showUntilIdx) {
-                              // Ez a hónap ebbe az esedékességbe tartozik
-                              if (isPaid) {
-                                // Ha kifizetve, csak az esedékesség hónapjában jelenjen meg
-                                return taskMonthIdx === idx;
-                              } else {
-                                // Ha nincs kifizetve, megjelenhet
-                                return true;
-                              }
-                            }
-                          }
-                          return false;
-                        }
-
-                        if (t.dueMonth === m.month && taskYear === m.year) return true;
-                        if (t.endDueMonth !== undefined) {
-                          const startYear = t.dueYear || taskYear;
-                          const endYear = t.endDueYear || startYear;
-                          const isInRange =
-                            (startYear < m.year || (startYear === m.year && t.dueMonth <= m.month)) &&
-                            (endYear > m.year || (endYear === m.year && t.endDueMonth >= m.month));
-                          return isInRange;
-                        }
-                        return false;
-                      })
-                      // Minden releváns hónap megjelenhet a horizontig
-                      .filter((t) => {
-                        const occurrenceYear = t.recurrence === 'éves'
-                          ? (getAnnualCalendarOccurrenceYear(t, m.year, m.month, today) ?? m.year)
-                          : m.year;
-                        return !isOccurrenceDeleted(
-                          t,
-                          getTaskOccurrenceKey(t, occurrenceYear, t.recurrence === 'éves' ? t.dueMonth : m.month)
-                        );
-                      })
-                      .map((t) => {
-                        const occurrenceYear = t.recurrence === 'éves'
-                          ? (getAnnualCalendarOccurrenceYear(t, m.year, m.month, today) ?? m.year)
-                          : m.year;
-                        const occurrenceMonth = t.recurrence === 'éves' ? t.dueMonth : m.month;
-                        const occurrenceKey = getTaskOccurrenceKey(t, occurrenceYear, occurrenceMonth);
-                        return ({
-                          ...t,
-                          paid: isOccurrencePaid(t, occurrenceKey, occurrenceYear, occurrenceMonth),
-                        } as Task);
-                      })
-                      .concat(recurringTaskOccurrences);
-                    const completedCount = items.filter((t) => t.paid).length;
+                    const completedCount = items.filter(task => task.paid).length;
+                    const billTotals = calendarBillTotals(items);
 
                     // Map-pel lineáris marad a csoportosítás sok napi/heti előfordulásnál is.
                     type CalendarTaskGroup = {
@@ -3800,18 +3652,14 @@ function App() {
                       paid: boolean;
                       dueDay?: number;
                       id: string;
-                      allTasks: Task[];
+                      allTasks: CalendarOccurrence[];
                       isMultiple: boolean;
                     };
                     const groupedItemsById = new Map<string, CalendarTaskGroup>();
                     items.forEach((task) => {
-                      const isGeneratedOccurrence = Boolean(
-                        task.parentTaskId && task.id.startsWith(`${task.parentTaskId}-`)
-                      );
+                      if (getCalendarOccurrencePresentation(task.paid, visibilityModeAfterPaid) === 'hidden') return;
                       const groupId = task.parentTaskId || task.id;
-                      const taskAmount = isGeneratedOccurrence
-                        ? task.amount || 0
-                        : task.monthlyAmount || task.amount || 0;
+                      const taskAmount = task.displayAmount;
                       const existingGroup = groupedItemsById.get(groupId);
 
                       if (!existingGroup) {
@@ -3836,10 +3684,7 @@ function App() {
                         existingGroup.dueDay = task.dueDay;
                       }
                     });
-                    const groupedItems = Array.from(groupedItemsById.values());
-
-                    // Az előrengetést kivesszük: mindig az occurrence-alapú fizetettség alapján mutatjuk az állapotot
-                    const displayedGroupedItems = groupedItems;
+                    const displayedGroupedItems = Array.from(groupedItemsById.values());
 
                     return (
                       <View
@@ -3872,6 +3717,7 @@ function App() {
                         </ScrollView>
 
                         <ScrollView
+                          key={calendarTarget && monthDeadlines[0]?.id===calendarTarget ? jumpRevision : 'regular'}
                           style={styles.monthScrollContent}
                           showsVerticalScrollIndicator={false}
                           nestedScrollEnabled={true}
@@ -3967,35 +3813,11 @@ function App() {
                                           <Text style={styles.collapseText}>▲ Összecsuk</Text>
                                         </TouchableOpacity>
                                       )}
-                                      {tasksToShow.map((task, idx) => {
-                                        const occurrenceYear = task.recurrence === 'éves'
-                                          ? (getAnnualCalendarOccurrenceYear(task, m.year, m.month, today) ?? m.year)
-                                          : m.year;
-                                        const occurrenceMonth = task.recurrence === 'éves' ? task.dueMonth : m.month;
-                                        const isAnnualPreview = task.recurrence === 'éves' && (
-                                          occurrenceYear !== m.year || occurrenceMonth !== m.month
-                                        );
-                                        const occurrenceKey = task.id.includes('-') && task.parentTaskId
-                                          ? toLocalDateKey(m.year, m.month, task.dueDay ?? 1)
-                                          : getTaskOccurrenceKey(task, occurrenceYear, occurrenceMonth);
-                                        const originalTaskId = task.parentTaskId || task.id;
-                                        const originalTask = taskById.get(originalTaskId);
-                                        const isPaid = task.paid;
-                                        const activityStatus = getOccurrenceActivityStatus(
-                                          originalTask ?? task,
-                                          new Date(
-                                            occurrenceYear,
-                                            occurrenceMonth,
-                                            task.dueDay ?? resolveOccurrenceDay(task, occurrenceYear, occurrenceMonth)
-                                          ),
-                                          today
-                                        );
-                                        const isSettledOccurrence = isPaid || activityStatus === 'settled';
-                                        const calendarPresentation = getCalendarOccurrencePresentation(
-                                          isSettledOccurrence,
-                                          visibilityModeAfterPaid
-                                        );
-                                        const shouldHideByVisibilityMode = calendarPresentation === 'hidden';
+                                      {tasksToShow.map((task) => {
+                                        const { occurrenceYear, occurrenceMonth, occurrenceKey, paid: isPaid, isPreview } = task;
+                                        const source = taskById.get(task.id);
+                                        if (!source) return null;
+                                        const calendarPresentation = getCalendarOccurrencePresentation(isPaid, visibilityModeAfterPaid);
                                         const shouldDimByVisibilityMode = calendarPresentation === 'dimmed';
                                         const startYear = task.dueYear ?? m.year;
                                         const endYear = task.endDueYear ?? startYear;
@@ -4022,128 +3844,30 @@ function App() {
                                             ? task.paymentType
                                             : undefined,
                                           task.recurrence,
-                                          isAnnualPreview
-                                            ? `esedékes: ${occurrenceYear}. ${months[task.dueMonth]} ${task.dueDay ?? 1}.`
+                                          isPreview
+                                            ? `esedékes: ${occurrenceYear}. ${months[occurrenceMonth]} ${task.dueDay ?? 1}.`
                                             : undefined,
                                           isBillingPeriodBased ? 'időszakos elszámolás' : undefined,
                                         ].filter((value): value is string => Boolean(value)).join(' · ');
                                         const handleCalendarPaidPress = () => {
-                                          // Heti ismétlődés kezelése
-                                          if (task.id.includes('-') && task.parentTaskId) {
-                                            const baseTask = taskById.get(originalTaskId);
-                                            const isReminderTask = baseTask?.itemType === 'reminder';
-
-                                            if (isPaid) {
-                                              const confirmText = isReminderTask
-                                                ? 'Visszavonod a teljesítést?'
-                                                : 'Visszaállítod ki nem fizettre?';
-                                              Alert.alert('Megerősítés', confirmText, [
-                                                { text: 'Nem', style: 'cancel' },
-                                                {
-                                                  text: 'Igen',
-                                                  onPress: () => {
-                                                    togglePaidForMonth(originalTaskId, m.year, m.month, undefined, occurrenceKey);
-                                                  },
-                                                },
-                                              ]);
-                                            } else {
-                                              if (isReminderTask) {
-                                                togglePaidForMonth(originalTaskId, m.year, m.month, undefined, occurrenceKey);
-                                              } else {
-                                                setPendingPayment({ id: originalTaskId, year: m.year, month: m.month, occurrenceKey });
-                                                setShowAmountModal(true);
-                                              }
-                                            }
-                                            return;
-                                          }
-
-                                          // Normál tétel kezelése
-                                          const currentTaskData = taskById.get(task.id);
-                                          if (!currentTaskData) return;
-
-                                          const normalizedTaskData = normalizeTask(currentTaskData);
-                                          const normalizedOccurrenceMonth = normalizedTaskData.recurrence === 'éves'
-                                            ? normalizedTaskData.dueMonth
-                                            : m.month;
-                                          const currentOccurrenceKey = getTaskOccurrenceKey(
-                                            normalizedTaskData,
-                                            occurrenceYear,
-                                            normalizedOccurrenceMonth
+                                          const settle = () => handleTeendokSettlementPress(
+                                            source, source, false, occurrenceYear, occurrenceMonth, occurrenceKey, isPaid
                                           );
-                                          const taskIsPaid = isOccurrencePaid(
-                                            normalizedTaskData,
-                                            currentOccurrenceKey,
-                                            occurrenceYear,
-                                            normalizedOccurrenceMonth
-                                          );
-
-                                          if (normalizedTaskData.itemType === 'reminder') {
-                                            togglePaidForMonth(task.id, occurrenceYear, normalizedOccurrenceMonth);
-                                            return;
-                                          }
-
-                                          if (taskIsPaid) {
-                                            if (Platform.OS === 'web') {
-                                              togglePaidForMonth(task.id, occurrenceYear, normalizedOccurrenceMonth);
-                                              return;
-                                            }
-                                            Alert.alert(
-                                              'Megerősítés',
-                                              'Visszaállítod ki nem fizettre?',
-                                              [
-                                                { text: 'Nem', style: 'cancel' },
-                                                {
-                                                  text: 'Igen',
-                                                  onPress: () => {
-                                                    togglePaidForMonth(task.id, occurrenceYear, normalizedOccurrenceMonth);
-                                                  },
-                                                },
-                                              ]
-                                            );
+                                          if (!isPaid && source.recurrence === 'havi' && source.itemType !== 'reminder'
+                                            && source.paymentType !== 'nincs összeg' && Platform.OS !== 'web') {
+                                            Alert.alert('Fizetés módja', 'Hogyan szeretnéd befizetni?', [
+                                              { text: 'Mégse', style: 'cancel' },
+                                              { text: 'Egy hónapra', onPress: settle },
+                                              { text: 'Időszakra', onPress: () => openTaskDetails(source) },
+                                            ]);
                                           } else {
-                                            // Havi ismétlődő (rezsi) tételeknél: kérdezzük meg, egy hónapra vagy időszakra fizetnél
-                                            if (normalizedTaskData.recurrence === 'havi') {
-                                              if (Platform.OS === 'web') {
-                                                setPendingPayment({ id: task.id, year: occurrenceYear, month: m.month });
-                                                setShowAmountModal(true);
-                                                return;
-                                              }
-                                              Alert.alert(
-                                                'Fizetés módja',
-                                                'Hogyan szeretnéd befizetni?',
-                                                [
-                                                  { text: 'Mégse', style: 'cancel' },
-                                                  {
-                                                    text: 'Egy hónapra',
-                                                    onPress: () => {
-                                                      setPendingPayment({ id: task.id, year: occurrenceYear, month: m.month });
-                                                      setShowAmountModal(true);
-                                                    },
-                                                  },
-                                                  {
-                                                    text: 'Időszakra',
-                                                    onPress: () => {
-                                                      openTaskDetails(normalizedTaskData);
-                                                    },
-                                                  },
-                                                ]
-                                              );
-                                            } else {
-                                              setPendingPayment({
-                                                id: task.id,
-                                                year: occurrenceYear,
-                                                month: normalizedOccurrenceMonth,
-                                              });
-                                              setShowAmountModal(true);
-                                            }
+                                            settle();
                                           }
                                         };
 
-                                        if (shouldHideByVisibilityMode) return null;
-
                                         return (
                                           <TouchableOpacity
-                                            key={task.id}
+                                            key={`${task.id}:${occurrenceKey}`}
                                             style={[
                                               styles.calendarCard,
                                               styles.calendarTaskCard,
@@ -4167,7 +3891,7 @@ function App() {
                                               >
                                                 {isPaid && <Text style={styles.calendarCheckmark}>✓</Text>}
                                                 <Text style={styles.calendarCardDayText}>
-                                                  {isAnnualPreview
+                                                  {isPreview
                                                     ? '↗'
                                                     : (task.dueDay ?? '?')}
                                                 </Text>
@@ -4191,23 +3915,7 @@ function App() {
                                                   {task.itemType === 'reminder' ? (
                                                     <Text style={{ fontStyle: 'italic', color: colors.accent2 }}>Emlékeztető</Text>
                                                   ) : (
-                                                    (() => {
-                                                      // Intervallum gyerek: saját paidAmounts-ot használ
-                                                      if (task.endDueMonth !== undefined && task.parentTaskId) {
-                                                        const paidAmount = task.paidAmounts?.[occurrenceKey];
-                                                        if (paidAmount !== undefined) {
-                                                          return `${formatAmount(paidAmount)} (fizetve)`;
-                                                        }
-                                                      } else {
-                                                        // Napi/heti occurrence vagy normál task: originalTask paidAmounts-ot használ
-                                                        const paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
-                                                        if (paidAmount !== undefined) {
-                                                          return `${formatAmount(paidAmount)} (fizetve)`;
-                                                        }
-                                                      }
-                                                      const displayAmount = (task.monthlyAmount ?? task.amount ?? 0);
-                                                      return formatAmount(displayAmount);
-                                                    })()
+                                                    formatAmount(task.displayAmount) + (isPaid ? ' (fizetve)' : '')
                                                   )}
                                                 </Text>
                                                 {task.note ? (
@@ -4255,12 +3963,11 @@ function App() {
                                                 style={[styles.monthDeleteButton, styles.calendarCardActionButton]}
                                                 onPress={(event) => {
                                                   event.stopPropagation();
-                                                  handleDeleteOccurrenceDirect(
-                                                    task,
-                                                    occurrenceYear,
-                                                    occurrenceMonth,
-                                                    occurrenceKey
-                                                  );
+                                                  if (source.endDueMonth !== undefined) {
+                                                    removeTaskOccurrence(source.id, occurrenceKey);
+                                                  } else {
+                                                    handleDeleteOccurrenceDirect(source, occurrenceYear, occurrenceMonth, occurrenceKey);
+                                                  }
                                                 }}
                                               >
                                                 <Text style={styles.monthDeleteText}>Törlés</Text>
@@ -4425,118 +4132,15 @@ function App() {
                           <Text style={styles.summaryTitle}>Kiadások</Text>
                           <View style={styles.summaryRow}>
                             <Text style={styles.summaryLabel}>🏠 Rezsi:</Text>
-                            <Text style={styles.summaryValue}>
-                              {formatAmount(
-                                displayedGroupedItems.reduce((sum, group) => {
-                                  const type = group.allTasks[0]?.paymentType;
-                                  if (type !== 'rezsi') return sum;
-                                  const groupSum = group.allTasks.reduce((s, t) => {
-                                    const isOccurrence = t.id.includes('-') && t.parentTaskId;
-                                    const occurrenceKey = isOccurrence
-                                      ? `${m.year}-${String(m.month + 1).padStart(2, '0')}-${String(t.dueDay).padStart(2, '0')}`
-                                      : getTaskOccurrenceKey(t, m.year, m.month);
-                                    let paidAmount;
-                                    if (t.endDueMonth !== undefined && t.parentTaskId) {
-                                      // Intervallum gyerek: saját paidAmounts
-                                      paidAmount = t.paidAmounts?.[occurrenceKey];
-                                    } else {
-                                      // Napi/heti vagy normál: originalTask paidAmounts
-                                      const originalTaskId = t.parentTaskId || t.id;
-                                      const originalTask = taskById.get(originalTaskId);
-                                      paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
-                                    }
-                                    const planned = t.monthlyAmount || t.amount || 0;
-                                    if (t.endDueMonth !== undefined) {
-                                      const taskStart = t.dueYear || m.year;
-                                      const taskEnd = t.endDueYear || taskStart;
-                                      const isInRange =
-                                        (taskStart < m.year || (taskStart === m.year && t.dueMonth <= m.month)) &&
-                                        (taskEnd > m.year || (taskEnd === m.year && t.endDueMonth >= m.month));
-                                      if (!isInRange) return s;
-                                    }
-                                    return s + (paidAmount !== undefined ? paidAmount : planned);
-                                  }, 0);
-                                  return sum + groupSum;
-                                }, 0)
-                              )}
-                            </Text>
+                            <Text style={styles.summaryValue}>{formatAmount(billTotals.utilities)}</Text>
                           </View>
                           <View style={styles.summaryRow}>
                             <Text style={styles.summaryLabel}>📺 Előfizetések:</Text>
-                            <Text style={styles.summaryValue}>
-                              {formatAmount(
-                                displayedGroupedItems.reduce((sum, group) => {
-                                  const type = group.allTasks[0]?.paymentType;
-                                  if (type !== 'előfizetés') return sum;
-                                  const groupSum = group.allTasks.reduce((s, t) => {
-                                    const isOccurrence = t.id.includes('-') && t.parentTaskId;
-                                    const occurrenceKey = isOccurrence
-                                      ? `${m.year}-${String(m.month + 1).padStart(2, '0')}-${String(t.dueDay).padStart(2, '0')}`
-                                      : getTaskOccurrenceKey(t, m.year, m.month);
-                                    let paidAmount;
-                                    if (t.endDueMonth !== undefined && t.parentTaskId) {
-                                      // Intervallum gyerek: saját paidAmounts
-                                      paidAmount = t.paidAmounts?.[occurrenceKey];
-                                    } else {
-                                      // Napi/heti vagy normál: originalTask paidAmounts
-                                      const originalTaskId = t.parentTaskId || t.id;
-                                      const originalTask = taskById.get(originalTaskId);
-                                      paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
-                                    }
-                                    const planned = t.monthlyAmount || t.amount || 0;
-                                    if (t.endDueMonth !== undefined) {
-                                      const taskStart = t.dueYear || m.year;
-                                      const taskEnd = t.endDueYear || taskStart;
-                                      const isInRange =
-                                        (taskStart < m.year || (taskStart === m.year && t.dueMonth <= m.month)) &&
-                                        (taskEnd > m.year || (taskEnd === m.year && t.endDueMonth >= m.month));
-                                      if (!isInRange) return s;
-                                    }
-                                    return s + (paidAmount !== undefined ? paidAmount : planned);
-                                  }, 0);
-                                  return sum + groupSum;
-                                }, 0)
-                              )}
-                            </Text>
+                            <Text style={styles.summaryValue}>{formatAmount(billTotals.subscriptions)}</Text>
                           </View>
                           <View style={styles.summaryRow}>
                             <Text style={styles.summaryLabel}>📌 Egyéb:</Text>
-                            <Text style={styles.summaryValue}>
-                              {formatAmount(
-                                displayedGroupedItems.reduce((sum, group) => {
-                                  const type = group.allTasks[0]?.paymentType;
-                                  const isOther = !type || type === 'egyéb' || type === 'nincs összeg';
-                                  if (!isOther) return sum;
-                                  const groupSum = group.allTasks.reduce((s, t) => {
-                                    const isOccurrence = t.id.includes('-') && t.parentTaskId;
-                                    const occurrenceKey = isOccurrence
-                                      ? `${m.year}-${String(m.month + 1).padStart(2, '0')}-${String(t.dueDay).padStart(2, '0')}`
-                                      : getTaskOccurrenceKey(t, m.year, m.month);
-                                    let paidAmount;
-                                    if (t.endDueMonth !== undefined && t.parentTaskId) {
-                                      // Intervallum gyerek: saját paidAmounts
-                                      paidAmount = t.paidAmounts?.[occurrenceKey];
-                                    } else {
-                                      // Napi/heti vagy normál: originalTask paidAmounts
-                                      const originalTaskId = t.parentTaskId || t.id;
-                                      const originalTask = taskById.get(originalTaskId);
-                                      paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
-                                    }
-                                    const planned = t.monthlyAmount || t.amount || 0;
-                                    if (t.endDueMonth !== undefined) {
-                                      const taskStart = t.dueYear || m.year;
-                                      const taskEnd = t.endDueYear || taskStart;
-                                      const isInRange =
-                                        (taskStart < m.year || (taskStart === m.year && t.dueMonth <= m.month)) &&
-                                        (taskEnd > m.year || (taskEnd === m.year && t.endDueMonth >= m.month));
-                                      if (!isInRange) return s;
-                                    }
-                                    return s + (paidAmount !== undefined ? paidAmount : planned);
-                                  }, 0);
-                                  return sum + groupSum;
-                                }, 0)
-                              )}
-                            </Text>
+                            <Text style={styles.summaryValue}>{formatAmount(billTotals.other)}</Text>
                           </View>
                           <View style={styles.summaryRow}>
                             <Text style={styles.summaryLabel}>🛒 Bevásárlólista:</Text>
@@ -4549,37 +4153,7 @@ function App() {
                           <View style={[styles.summaryRow, styles.summaryTotal]}>
                             <Text style={styles.summaryTotalLabel}>Összesen:</Text>
                             <Text style={styles.summaryTotalValue}>
-                              {formatAmount(
-                                displayedGroupedItems.reduce((sum, group) => {
-                                  const groupSum = group.allTasks.reduce((s, t) => {
-                                    const isOccurrence = t.id.includes('-') && t.parentTaskId;
-                                    const occurrenceKey = isOccurrence
-                                      ? `${m.year}-${String(m.month + 1).padStart(2, '0')}-${String(t.dueDay).padStart(2, '0')}`
-                                      : getTaskOccurrenceKey(t, m.year, m.month);
-                                    let paidAmount;
-                                    if (t.endDueMonth !== undefined && t.parentTaskId) {
-                                      // Intervallum gyerek: saját paidAmounts
-                                      paidAmount = t.paidAmounts?.[occurrenceKey];
-                                    } else {
-                                      // Napi/heti vagy normál: originalTask paidAmounts
-                                      const originalTaskId = t.parentTaskId || t.id;
-                                      const originalTask = taskById.get(originalTaskId);
-                                      paidAmount = originalTask?.paidAmounts?.[occurrenceKey];
-                                    }
-                                    const planned = t.monthlyAmount || t.amount || 0;
-                                    if (t.endDueMonth !== undefined) {
-                                      const taskStart = t.dueYear || m.year;
-                                      const taskEnd = t.endDueYear || taskStart;
-                                      const isInRange =
-                                        (taskStart < m.year || (taskStart === m.year && t.dueMonth <= m.month)) &&
-                                        (taskEnd > m.year || (taskEnd === m.year && t.endDueMonth >= m.month));
-                                      if (!isInRange) return s;
-                                    }
-                                    return s + (paidAmount !== undefined ? paidAmount : planned);
-                                  }, 0);
-                                  return sum + groupSum;
-                                }, 0) + monthShoppingAmount + monthRecordedExpenseAmount
-                              )}
+                              {formatAmount(billTotals.total + monthShoppingAmount + monthRecordedExpenseAmount)}
                             </Text>
                           </View>
                         </View>
@@ -4594,10 +4168,16 @@ function App() {
         </Tab.Screen>
         <Tab.Screen name="Lista">
           {() => {
-            if (activeTab !== 'Lista') return null;
             return (
+            <TabContent active={activeTab==='Lista'}>
             <SafeAreaView style={styles.container}>
-              <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+              <SectionList<ShoppingItem>
+                ref={shoppingListRef} key={requestFilter ?? 'all'}
+                sections={shoppingSections} keyExtractor={item=>item.id}
+                renderItem={({item})=>renderShoppingItemCard(item,item.completed)}
+                stickySectionHeadersEnabled={false} initialNumToRender={8} windowSize={7}
+                contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled"
+                ListHeaderComponent={<>
                 {renderScreenHeader(
                   'cart-outline',
                   'Bevásárlólista',
@@ -4605,6 +4185,16 @@ function App() {
                     ? `${openShoppingItems.length} tétel vár beszerzésre`
                     : 'Minden szükséges dolgot beszereztél'
                 )}
+                {requestFilter && <View style={styles.shoppingComposer}>
+                  <Text style={styles.cardMeta}>Csak a kiválasztott beszerzés tételei látszanak.</Text>
+                  <TouchableOpacity style={styles.chip} onPress={()=>navigationRef.goBack()}>
+                    <Text style={styles.chipText}>Vissza a beszerzéshez</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.chip} onPress={()=>{cancelShoppingSelection();setRequestFilter(undefined);}}>
+                    <Text style={styles.chipText}>Teljes lista</Text>
+                  </TouchableOpacity>
+                </View>}
+                {!requestFilter && <>
                 <View style={styles.notificationStatusCard}>
                   <View style={styles.notificationStatusCopy}>
                     <MaterialCommunityIcons
@@ -4647,7 +4237,8 @@ function App() {
                   </View>
                 ) : null}
 
-                <View style={styles.shoppingComposer}>
+                </>}
+                {(!requestFilter || editingShoppingItemId) && <View style={styles.shoppingComposer}>
                   <View style={styles.formCardHeader}>
                     <View style={styles.formCardIcon}>
                       <MaterialCommunityIcons
@@ -4685,7 +4276,10 @@ function App() {
                         editable={!(editingRow?.procurementId && editingRow.completed)}
                         keyboardType={editingRow?.procurementId ? 'decimal-pad' : 'default'}
                         value={shoppingQuantity}
-                        onChangeText={setShoppingQuantity}
+                        onChangeText={value => {
+                          if (value !== shoppingQuantity) setShoppingAmount('');
+                          setShoppingQuantity(value);
+                        }}
                         maxLength={60}
                         placeholder={editingRow?.stockUnit ? 'Például 2' : 'Például 2 db'}
                         placeholderTextColor={colors.muted}
@@ -4704,6 +4298,7 @@ function App() {
                     </View>
                   </View>
                   <Text style={styles.fieldLabel}>Becsült vagy tényleges teljes ár</Text>
+                  <Text style={styles.helper}>Mennyiségmódosítás után add meg újra a teljes árat.</Text>
                   <TextInput
                     style={styles.input}
                     value={shoppingAmount}
@@ -4714,7 +4309,7 @@ function App() {
                   />
                   <Text style={styles.fieldLabel}>Vásárlás dátuma</Text>
                   <Text style={styles.helper}>
-                    {shoppingItems.find((item) => item.id === editingShoppingItemId)?.completed
+                    {editingRow?.completed
                       ? 'A dátum módosítása az egész közös vásárlási gyűjtőt és a kapcsolt nyugtát együtt frissíti.'
                       : 'Vásárlás dátuma – ezt használja a naptár és a statisztika, amikor megvettnek jelölöd.'}
                   </Text>
@@ -4772,9 +4367,9 @@ function App() {
                       <Text style={styles.chipText}>Szerkesztés mégse</Text>
                     </TouchableOpacity>
                   ) : null}
-                </View>
-
-                {openShoppingItems.length > 0 ? (
+                </View>}
+                </>}
+                renderSectionHeader={({section})=>section.key==='open' ? (openShoppingItems.length > 0 ? (
                   <>
                     <View style={styles.listSectionHeader}>
                       <Text style={styles.sectionDividerTitle}>Beszerzendő</Text>
@@ -4823,21 +4418,18 @@ function App() {
                         </TouchableOpacity>
                       </View>
                     ) : null}
-                    {openShoppingItems.map((item) => renderShoppingItemCard(item))}
                   </>
                 ) : (
                   <View style={styles.emptyCard}>
                     <MaterialCommunityIcons name="cart-check" size={32} color={colors.accent} />
                     <Text style={styles.cardTitle}>A lista üres</Text>
-                    <Text style={styles.cardMeta}>Az állandó értesítés automatikusan eltűnt.</Text>
+                    <Text style={styles.cardMeta}>{requestFilter?'Ehhez a beszerzéshez nincs nyitott sor.':'Nincs nyitott bevásárlási tétel.'}</Text>
                   </View>
-                )}
-
-                {completedShoppingItems.length > 0 ? (
+                )) : completedShoppingItems.length > 0 ? (
                   <>
                     <View style={styles.listSectionHeader}>
                       <Text style={styles.sectionDividerTitle}>Teljesítve ({completedShoppingItems.length})</Text>
-                      <TouchableOpacity
+                      {!requestFilter && <TouchableOpacity
                         accessibilityRole="button"
                         hitSlop={8}
                         style={styles.listHeaderAction}
@@ -4848,22 +4440,25 @@ function App() {
                         )}
                       >
                         <Text style={styles.deleteText}>Törlés</Text>
-                      </TouchableOpacity>
+                      </TouchableOpacity>}
                     </View>
-                    {completedShoppingItems.map((item) => renderShoppingItemCard(item, true))}
                   </>
                 ) : null}
-              </ScrollView>
+              />
             </SafeAreaView>
+            </TabContent>
             );
           }}
         </Tab.Screen>
         <Tab.Screen name="Költések">
           {() => {
-            if (activeTab !== 'Költések') return null;
             return (
+            <TabContent active={activeTab==='Költések'}>
             <SafeAreaView style={styles.container}>
-              <ScrollView contentContainerStyle={styles.scroll}>
+              <FlatList data={filteredExpenses} keyExtractor={item=>item.id}
+                renderItem={({item})=>renderExpenseCard(item)} keyboardShouldPersistTaps="handled"
+                initialNumToRender={8} windowSize={7} contentContainerStyle={styles.scroll}
+                ListHeaderComponent={<>
                 {renderScreenHeader(
                   'receipt-text-outline',
                   'Költések',
@@ -4972,451 +4567,36 @@ function App() {
                     <Text style={styles.cardTitle}>Nincs találat.</Text>
                     <Text style={styles.cardMeta}>Próbálj más keresést vagy kategóriát.</Text>
                   </View>
-                ) : filteredExpenses.map(renderExpenseCard)}
-              </ScrollView>
+                ) : null}
+              </>}/>
             </SafeAreaView>
+            </TabContent>
             );
           }}
         </Tab.Screen>
         <Tab.Screen name="Statisztika">
-          {() => {
-            // Év szerinti csoportosítás (fizetett + tervezett)
-            const yearlyData = useMemo(() => {
-              const currentYear = today.getFullYear();
-              let earliestStatisticsYear = currentYear - 2;
-              const includeHistoricalYear = (value: unknown) => {
-                const year = typeof value === 'number' ? value : Number(value);
-                if (!Number.isInteger(year) || year < currentYear - 25 || year > currentYear) return;
-                earliestStatisticsYear = Math.min(earliestStatisticsYear, year);
-              };
-
-              expenses.forEach((expense) => includeHistoricalYear(expense.purchasedAt.slice(0, 4)));
-              shoppingItems.forEach((item) => {
-                if (item.purchasedOn) includeHistoricalYear(item.purchasedOn.slice(0, 4));
-              });
-              tasks.forEach((task) => {
-                includeHistoricalYear(task.dueYear);
-                [
-                  task.paidByMonth,
-                  task.paidByOccurrence,
-                  task.paidAmounts,
-                  task.paidAtByOccurrence,
-                ].forEach((record) => {
-                  Object.keys(record ?? {}).forEach((key) => includeHistoricalYear(key.slice(0, 4)));
-                });
-              });
-
-              const statisticsYears = Array.from(
-                { length: currentYear - earliestStatisticsYear + 1 },
-                (_, index) => earliestStatisticsYear + index
-              );
-              const years: Record<number, {
-                paidTotal: number;
-                plannedTotal: number;
-                paidMonths: number[];
-                plannedMonths: number[];
-                paidQuarters: number[];
-                plannedQuarters: number[];
-                paidHalves: number[];
-                plannedHalves: number[];
-                recordedExpenseTotal: number;
-                shoppingTotal: number;
-              }> = {};
-
-              statisticsYears.forEach((year) => {
-                years[year] = {
-                  paidTotal: 0,
-                  plannedTotal: 0,
-                  paidMonths: Array(12).fill(0),
-                  plannedMonths: Array(12).fill(0),
-                  paidQuarters: [0, 0, 0, 0],
-                  plannedQuarters: [0, 0, 0, 0],
-                  paidHalves: [0, 0],
-                  plannedHalves: [0, 0],
-                  recordedExpenseTotal: 0,
-                  shoppingTotal: 0,
-                };
-              });
-
-              const addAmounts = (year: number, month: number, paidAmount: number, plannedAmount: number) => {
-                if (!(year in years)) return;
-                const quarter = Math.floor(month / 3); // month 0-indexed
-                const half = month <= 5 ? 0 : 1;
-                years[year].paidTotal += paidAmount;
-                years[year].plannedTotal += plannedAmount;
-                years[year].paidMonths[month] += paidAmount;
-                years[year].plannedMonths[month] += plannedAmount;
-                years[year].paidQuarters[quarter] += paidAmount;
-                years[year].plannedQuarters[quarter] += plannedAmount;
-                years[year].paidHalves[half] += paidAmount;
-                years[year].plannedHalves[half] += plannedAmount;
-              };
-
-              for (const year of statisticsYears) {
-                for (let month = 0; month < 12; month++) {
-                  // Napi/heti ismétlődések előfordulásai
-                  const recurringTaskOccurrences: Task[] = [];
-                  tasks.forEach((t) => {
-                    // Emlékeztető típusokat kihagyunk a statisztikából
-                    if (t.itemType === 'reminder') return;
-                    if (
-                      (t.recurrence !== 'napi' && t.recurrence !== 'heti') ||
-                      !t.dueDay ||
-                      t.dueYear === undefined
-                    ) return;
-
-                    getTaskOccurrenceDatesInMonth(t, year, month).forEach((occurrenceDate) => {
-                      const occurrenceDay = occurrenceDate.getDate();
-                      const occurrenceKey = toLocalDateKey(year, month, occurrenceDay);
-                      if (isOccurrenceDeleted(t, occurrenceKey)) return;
-                      recurringTaskOccurrences.push({
-                        ...t,
-                        dueDay: occurrenceDay,
-                        paid: isOccurrencePaid(t, occurrenceKey, year, month),
-                        id: `${t.id}-${occurrenceKey}`,
-                        parentTaskId: t.id,
-                      });
-                    });
-                  });
-
-                  const taskMonthIdx = year * 12 + month;
-                  const horizonIdx = (currentYear + 1) * 12 + 11; // következő év vége
-
-                  const baseItems = tasks.filter((t) => {
-                    if (t.parentTaskId && !validTaskIds.has(t.parentTaskId)) return false;
-                    const taskYear = getTaskYear(t, today);
-                    const startIdx = (t.dueYear ?? taskYear) * 12 + t.dueMonth;
-
-                    if (t.recurrence === 'napi' || t.recurrence === 'heti') return false;
-
-                    if (t.recurrence === 'havi') {
-                      const endIdx =
-                        t.endDueMonth !== undefined
-                          ? (t.endDueYear ?? (t.dueYear ?? taskYear)) * 12 + t.endDueMonth
-                          : horizonIdx;
-                      return taskMonthIdx >= startIdx && taskMonthIdx <= endIdx;
-                    }
-
-                    if (t.recurrence && ['negyedéves', 'féléves', 'éves'].includes(t.recurrence)) {
-                      const increment = t.recurrence === 'negyedéves' ? 3 : t.recurrence === 'féléves' ? 6 : 12;
-                      for (let idx = startIdx; idx <= horizonIdx; idx += increment) {
-                        const dueY = Math.floor(idx / 12);
-                        const dueM = idx % 12;
-                        const nextDueIdx = idx + increment;
-                        if (taskMonthIdx >= idx && taskMonthIdx < nextDueIdx) {
-                          const key = getTaskOccurrenceKey(t, dueY, dueM);
-                          const isPaid = isOccurrencePaid(t, key, dueY, dueM);
-                          if (isPaid) return taskMonthIdx === idx;
-                          return true;
-                        }
-                      }
-                      return false;
-                    }
-
-                    if (t.dueMonth === month && taskYear === year) return true;
-                    if (t.endDueMonth !== undefined) {
-                      const startYear = t.dueYear || taskYear;
-                      const endYear = t.endDueYear || startYear;
-                      const inRange =
-                        (startYear < year || (startYear === year && t.dueMonth <= month)) &&
-                        (endYear > year || (endYear === year && t.endDueMonth >= month));
-                      return inRange;
-                    }
-                    return false;
-                  });
-
-                  const items = baseItems
-                    .filter((t) => !isOccurrenceDeleted(t, getTaskOccurrenceKey(t, year, month)))
-                    .map((t) => {
-                      const occurrenceKey = getTaskOccurrenceKey(t, year, month);
-                      return ({ ...t, paid: isOccurrencePaid(t, occurrenceKey, year, month) } as Task);
-                    })
-                    .concat(recurringTaskOccurrences);
-
-                  items.forEach((item) => {
-                    // Emlékeztető típusokat kihagyjuk a statisztikából
-                    if (item.itemType === 'reminder') return;
-
-                    const plannedAmount = item.monthlyAmount || item.amount || 0;
-                    const occurrenceKey =
-                      item.id.includes('-') && item.parentTaskId
-                        ? `${year}-${String(month + 1).padStart(2, '0')}-${String(item.dueDay).padStart(2, '0')}`
-                        : getTaskOccurrenceKey(item, year, month);
-
-                    const originalTask = item.parentTaskId
-                      ? taskById.get(item.parentTaskId)
-                      : undefined;
-
-                    const paidAmount =
-                      originalTask?.paidAmounts?.[occurrenceKey]
-                      ?? getOccurrencePaidAmount(item, occurrenceKey, year, month)
-                      ?? (item.paid ? plannedAmount : 0);
-
-                    const occurrenceDate = new Date(year, month, item.dueDay ?? 1);
-                    const sourceTask = originalTask ?? item;
-                    const allocation = buildFinancialAllocationForOccurrence(
-                      sourceTask,
-                      occurrenceDate,
-                      plannedAmount,
-                      paidAmount,
-                      statisticsBasis,
-                      occurrenceKey
-                    );
-
-                    if (!allocation) return;
-
-                    Object.entries(allocation.planned).forEach(([monthKey, value]) => {
-                      const parsed = parseYearMonthKey(monthKey);
-                      if (!parsed) return;
-                      addAmounts(parsed.year, parsed.month, 0, value);
-                    });
-
-                    Object.entries(allocation.paid).forEach(([monthKey, value]) => {
-                      const parsed = parseYearMonthKey(monthKey);
-                      if (!parsed) return;
-                      addAmounts(parsed.year, parsed.month, value, 0);
-                    });
-                  });
-                }
-              }
-
-              expenses.forEach((expense) => {
-                const purchasedAt = parseIsoDateStrict(expense.purchasedAt);
-                if (!purchasedAt || !(purchasedAt.getFullYear() in years)) return;
-                addAmounts(purchasedAt.getFullYear(), purchasedAt.getMonth(), expense.amount, 0);
-                years[purchasedAt.getFullYear()].recordedExpenseTotal += expense.amount;
-              });
-
-              shoppingItems.forEach((item) => {
-                if (!item.completed || item.amount === undefined || !item.purchasedOn) return;
-                if (item.purchaseGroupId && linkedExpenseByShoppingPurchaseGroupId.has(item.purchaseGroupId)) return;
-                const purchasedOn = parseIsoDateStrict(item.purchasedOn);
-                if (!purchasedOn || !(purchasedOn.getFullYear() in years)) return;
-                addAmounts(purchasedOn.getFullYear(), purchasedOn.getMonth(), item.amount, 0);
-                years[purchasedOn.getFullYear()].shoppingTotal += item.amount;
-              });
-
-              return Object.entries(years)
-                .sort((a, b) => Number(b[0]) - Number(a[0]))
-                .map(([year, data]) => ({
-                  year: Number(year),
-                  paidTotal: data.paidTotal,
-                  plannedTotal: data.plannedTotal,
-                  paidMonths: data.paidMonths,
-                  plannedMonths: data.plannedMonths,
-                  paidQuarters: data.paidQuarters,
-                  plannedQuarters: data.plannedQuarters,
-                  paidHalves: data.paidHalves,
-                  plannedHalves: data.plannedHalves,
-                  recordedExpenseTotal: data.recordedExpenseTotal,
-                  shoppingTotal: data.shoppingTotal,
-                }));
-            }, [
-              tasks,
-              expenses,
-              linkedExpenseByShoppingPurchaseGroupId,
-              shoppingItems,
-              statisticsBasis,
-              taskById,
-              today,
-              validTaskIds,
-            ]);
-
-            if (activeTab !== 'Statisztika') return null;
-
-            const StatisticsComparisonSection = ({
-              title,
-              paidData,
-              plannedData,
-            }: {
-              title: string;
-              paidData: Array<{ label: string; amount: number }>;
-              plannedData: Array<{ label: string; amount: number }>;
-            }) => {
-              const visibleData = paidData
-                .map((paidItem, index) => ({
-                  label: paidItem.label,
-                  paidAmount: Number.isFinite(paidItem.amount) ? paidItem.amount : 0,
-                  plannedAmount: Number.isFinite(plannedData[index]?.amount) ? plannedData[index].amount : 0,
-                }))
-                .filter((item) => item.paidAmount > 0 || item.plannedAmount > 0);
-              if (visibleData.length === 0) return null;
-              const maxAmount = Math.max(
-                ...visibleData.flatMap((item) => [item.paidAmount, item.plannedAmount]),
-                1
-              );
-
-              return (
-                <View style={styles.statisticsSection}>
-                  <View style={styles.statisticsSectionHeader}>
-                    <Text style={styles.statisticsTitle}>{title}</Text>
-                    <View style={styles.statisticsLegend}>
-                      <View style={styles.statisticsLegendItem}>
-                        <View style={[styles.statisticsLegendDot, styles.statisticsLegendDotPaid]} />
-                        <Text style={styles.statisticsLegendText}>Tény</Text>
-                      </View>
-                      <View style={styles.statisticsLegendItem}>
-                        <View style={[styles.statisticsLegendDot, styles.statisticsLegendDotPlanned]} />
-                        <Text style={styles.statisticsLegendText}>Terv</Text>
-                      </View>
-                    </View>
-                  </View>
-                  {visibleData.map((item) => (
-                    <View key={item.label} style={styles.statisticsItem}>
-                      <Text style={styles.statisticsPeriodLabel}>{item.label}</Text>
-                      <View style={styles.statisticsSeriesHeader}>
-                        <Text style={styles.statisticsSeriesLabel}>Tény</Text>
-                        <Text style={styles.statisticsItemAmount}>{formatAmount(item.paidAmount)}</Text>
-                      </View>
-                      <View style={styles.statisticsBarContainer}>
-                        <LinearGradient
-                          colors={['#2dd4bf', colors.accent]}
-                          start={{ x: 0, y: 0 }}
-                          end={{ x: 1, y: 0 }}
-                          style={[
-                            styles.statisticsBar,
-                            { width: `${(item.paidAmount / maxAmount) * 100}%` },
-                          ]}
-                        />
-                      </View>
-                      <View style={styles.statisticsSeriesHeader}>
-                        <Text style={styles.statisticsSeriesLabel}>Terv</Text>
-                        <Text style={[styles.statisticsItemAmount, styles.statisticsPlannedAmount]}>
-                          {formatAmount(item.plannedAmount)}
-                        </Text>
-                      </View>
-                      <View style={styles.statisticsBarContainer}>
-                        <LinearGradient
-                          colors={['#38bdf8', colors.accent2]}
-                          start={{ x: 0, y: 0 }}
-                          end={{ x: 1, y: 0 }}
-                          style={[
-                            styles.statisticsBar,
-                            { width: `${(item.plannedAmount / maxAmount) * 100}%` },
-                          ]}
-                        />
-                      </View>
-                    </View>
-                  ))}
-                </View>
-              );
-            };
-
-            return (
-              <SafeAreaView style={styles.container}>
-                <ScrollView contentContainerStyle={styles.scroll}>
-                  {renderScreenHeader(
-                    'chart-box-outline',
-                    'Statisztika',
-                    'Kiadások és kötelezettségek időszakokra bontva'
-                  )}
-                  <View style={styles.card}>
-                    <Text style={styles.label}>Statisztikai nézet</Text>
-                    <View style={styles.chipRow}>
-                      <TouchableOpacity
-                        accessibilityRole="radio"
-                        accessibilityState={{ checked: statisticsBasis === 'dueDate' }}
-                        style={[styles.chipSmall, statisticsBasis === 'dueDate' && styles.chipSmallActive]}
-                        onPress={() => setStatisticsBasis('dueDate')}
-                      >
-                        <Text style={[styles.chipSmallText, statisticsBasis === 'dueDate' && styles.chipSmallTextActive]}>
-                          Fizetés szerint
-                        </Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        accessibilityRole="radio"
-                        accessibilityState={{ checked: statisticsBasis === 'coveragePeriod' }}
-                        style={[styles.chipSmall, statisticsBasis === 'coveragePeriod' && styles.chipSmallActive]}
-                        onPress={() => setStatisticsBasis('coveragePeriod')}
-                      >
-                        <Text style={[styles.chipSmallText, statisticsBasis === 'coveragePeriod' && styles.chipSmallTextActive]}>
-                          Lefedett időszak szerint
-                        </Text>
-                      </TouchableOpacity>
-                    </View>
-                    <Text style={styles.cardMeta}>
-                      {statisticsBasis === 'dueDate'
-                        ? 'A kiadás abban a hónapban jelenik meg, amikor fizetni kell.'
-                        : 'Az időszakot lefedő tételek a lefedett hónapokra oszlanak.'}
-                    </Text>
-                  </View>
-                  {yearlyData.every(y => y.paidTotal === 0 && y.plannedTotal === 0) ? (
-                    <View style={styles.emptyCard}>
-                      <Text style={styles.cardTitle}>Nincs adat</Text>
-                      <Text style={styles.cardMeta}>Rögzíts költést vagy rendezz egy teendőt a statisztika megjelenítéséhez.</Text>
-                    </View>
-                  ) : (
-                    <>
-                      {yearlyData
-                        .filter((yearData) => yearData.paidTotal > 0 || yearData.plannedTotal > 0)
-                        .map((yearData) => (
-                        <View key={yearData.year} style={styles.yearSection}>
-                          <Text style={styles.yearTitle}>{yearData.year}</Text>
-
-                          {/* Éves összesen */}
-                          <View style={styles.yearTotalCard}>
-                            <Text style={styles.yearTotalLabel}>Tényleges kiadás összesen:</Text>
-                            <Text style={styles.yearTotalValue}>{formatAmount(yearData.paidTotal)}</Text>
-                            <Text style={styles.cardMeta}>
-                              Ebből rögzített költés: {formatAmount(yearData.recordedExpenseTotal)} · bevásárlólista: {formatAmount(yearData.shoppingTotal)}
-                            </Text>
-                          </View>
-                          <View style={[styles.yearTotalCard, styles.yearPlannedCard]}>
-                            <Text style={styles.yearTotalLabel}>Tervezett összesen:</Text>
-                            <Text style={[styles.yearTotalValue, styles.yearPlannedValue]}>
-                              {formatAmount(yearData.plannedTotal)}
-                            </Text>
-                          </View>
-
-                          <StatisticsComparisonSection
-                            title="Havi összehasonlítás"
-                            paidData={yearData.paidMonths.map((amount, idx) => ({
-                              label: months[idx],
-                              amount,
-                            }))}
-                            plannedData={yearData.plannedMonths.map((amount, idx) => ({
-                              label: months[idx],
-                              amount,
-                            }))}
-                          />
-
-                          <StatisticsComparisonSection
-                            title="Negyedéves összehasonlítás"
-                            paidData={yearData.paidQuarters.map((amount, idx) => ({
-                              label: `Q${idx + 1}`,
-                              amount,
-                            }))}
-                            plannedData={yearData.plannedQuarters.map((amount, idx) => ({
-                              label: `Q${idx + 1}`,
-                              amount,
-                            }))}
-                          />
-
-                          <StatisticsComparisonSection
-                            title="Féléves összehasonlítás"
-                            paidData={yearData.paidHalves.map((amount, idx) => ({
-                              label: `H${idx + 1}`,
-                              amount,
-                            }))}
-                            plannedData={yearData.plannedHalves.map((amount, idx) => ({
-                              label: `H${idx + 1}`,
-                              amount,
-                            }))}
-                          />
-                        </View>
-                      ))}
-                    </>
-                  )}
-                </ScrollView>
-              </SafeAreaView>
-            );
-          }}
+          {() => (
+            <StatisticsScreen
+              active={activeTab === 'Statisztika'}
+              tasks={tasks}
+              expenses={expenses}
+              shoppingItems={shoppingItems}
+              today={today}
+              statisticsBasis={statisticsBasis}
+              setStatisticsBasis={setStatisticsBasis}
+              header={renderScreenHeader('chart-box-outline', 'Statisztika', 'Kiadások és kötelezettségek időszakokra bontva')}
+              months={months}
+              styles={styles}
+              colors={colors}
+              formatAmount={formatAmount}
+            />
+          )}
         </Tab.Screen>
         <Tab.Screen name="Otthon">
-          {() => activeTab !== 'Otthon' ? null :
-            <HomeScreen key={homeTarget.revision} initial={homeTarget.route} ledger={ledger} today={homeToday}
+          {() =>
+            <HomeScreen active={activeTab==='Otthon'} calendar={openCalendar} key={homeTarget.revision} initial={homeTarget.route} ledger={ledger} today={homeToday}
               back={()=>navigationRef.canGoBack()?navigationRef.goBack():navigationRef.navigate('Teendők' as never)}
-              openShopping={()=>navigationRef.navigate('Lista' as never)}
+              openShopping={openShopping}
               notifications={homeNotifications} applyStock={applyStock} applyDeadline={applyDeadline}
               savePreferences={alerts=>{
                 const current = ledgerRef.current;
@@ -5624,16 +4804,28 @@ function App() {
                     </View>
                     <View style={styles.backupStatusRow}>
                       <MaterialCommunityIcons
-                        name={lastExportAt ? 'cloud-check-outline' : 'cloud-alert-outline'}
+                        name="file-document-outline"
                         size={17}
                         color={lastExportAt ? colors.accent2 : colors.warning}
                       />
                       <Text style={styles.backupStatusText}>
                         {lastExportAt
-                          ? `Utolsó kézi export: ${new Date(lastExportAt).toLocaleString('hu-HU')}`
-                          : 'Külső biztonsági mentés még nem készült'}
+                          ? `Helyi export: ${new Date(lastExportAt).toLocaleString('hu-HU')}`
+                          : 'Még nem volt kézi export'}
                       </Text>
                     </View>
+                    <Text style={styles.backupStatusText}>{lastConfirmedAt
+                      ? 'Megerősített külső másolat: '+new Date(lastConfirmedAt).toLocaleString('hu-HU')
+                      : 'Nincs megerősített külső másolat.'}</Text>
+                    {lastExportAt && lastExportAt!==lastConfirmedAt && <TouchableOpacity
+                      style={styles.chip} onPress={()=>requestDeleteConfirmation('Külső mentés megerősítése',
+                        'Ellenőrizted a legutóbbi exportfájlt a készüléken kívül is?',
+                        ()=>void confirmExport(lastExportAt),{confirmLabel:'Igen, megvan',tone:'positive'})}>
+                      <Text style={styles.chipText}>A legutóbbi exportot külső helyre mentettem</Text>
+                    </TouchableOpacity>}
+                    {recoveryAvailable && <TouchableOpacity style={styles.chip} onPress={restorePrior}>
+                      <Text style={styles.chipText}>Import előtti állapot visszaállítása</Text>
+                    </TouchableOpacity>}
                   </View>
                   {storageWriteErrors.length > 0 ? (
                     <View style={styles.notificationWarning}>
@@ -5726,6 +4918,37 @@ function App() {
                 </Text>
               </TouchableOpacity>
             </View>
+          </View>
+        </View>
+      </Modal>
+      <Modal visible={!!receiptChoice} transparent onRequestClose={() => setReceiptChoice(null)}>
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalContent}>
+            <ScrollView>
+              <Text style={styles.modalTitle}>Korábbi nyugta helyreállítása?</Text>
+              {receiptChoice?.candidates.map(({receipt:e,line,row},i) => (
+                <Text key={i} style={styles.cardMeta}>{row.title} · {line.quantity ? line.quantity+' '+row.stockUnit+' · ' : ''}{e.merchant} · {e.purchasedAt} · {formatAmount(e.amount)}</Text>
+              ))}
+              <Text style={styles.cardMeta}>Új vásárlásnál a korábbi nyugta megmarad, a most megadott ár külön számít.</Text>
+              {receiptChoice?.restored ? <>
+                <Text style={styles.cardMeta}>A visszavont sorokat az eredeti nyugta dátumával, új kiadás nélkül is visszaállíthatod.</Text>
+                <TouchableOpacity style={[styles.chip,styles.chipPrimary]} onPress={() => finishReceipt(receiptChoice.restored)}>
+                  <Text style={styles.chipTextStrong}>Vissza az eredeti nyugtára</Text>
+                </TouchableOpacity>
+              </> : receiptChoice?.alternatives.length ? <>
+                <Text style={styles.cardMeta}>Melyik korábbi átvételt állítsuk vissza?</Text>
+                {receiptChoice.alternatives.map(({receipt:e,line,restore},i)=>
+                  <TouchableOpacity key={i} style={styles.chip} onPress={()=>finishReceipt(restore())}>
+                    <Text style={styles.chipText}>{e.merchant} · {e.purchasedAt} · {formatAmount(e.amount)} / sor: {formatAmount(line.amount)}</Text>
+                  </TouchableOpacity>)}
+              </> : <Text style={styles.cardMeta}>A mennyiség eltér vagy több kapcsolat lehetséges. A helyreállításhoz lépj vissza, és a Beszerzésekben egyenként vedd át az eredeti részleteket.</Text>}
+              <TouchableOpacity style={styles.chip} onPress={() => finishReceipt(receiptChoice?.separate)}>
+                <Text style={styles.chipText}>Új vásárlás külön</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.chip} onPress={() => setReceiptChoice(null)}>
+                <Text style={styles.chipText}>Mégse</Text>
+              </TouchableOpacity>
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -6540,200 +5763,6 @@ function toBudapestDateKeyFromInstant(value?: string): string | null {
   }
 }
 
-async function cancelTaskNotifications(notificationIds: string[], taskId?: string) {
-  await Promise.all(notificationIds.map((id) =>
-    Notifications.cancelScheduledNotificationAsync(id).catch(() => undefined)
-  ));
-  if (taskId) {
-    const presented = await Notifications.getPresentedNotificationsAsync().catch(() => []);
-    await Promise.all(presented
-      .filter((notification) => notification.request.content.data?.taskId === taskId)
-      .map((notification) =>
-        Notifications.dismissNotificationAsync(notification.request.identifier).catch(() => undefined)
-      ));
-  }
-}
-
-function invalidateTaskNotificationSync(taskId: string) {
-  taskNotificationRevisions.set(taskId, (taskNotificationRevisions.get(taskId) ?? 0) + 1);
-}
-
-function replaceTaskNotifications(
-  task: Task,
-  previousNotificationIds: string[],
-  applyNotificationIds: (notificationIds: string[]) => void
-) {
-  const revision = (taskNotificationRevisions.get(task.id) ?? 0) + 1;
-  taskNotificationRevisions.set(task.id, revision);
-
-  const queued = taskNotificationSyncQueue
-    .catch(() => undefined)
-    .then(async () => {
-      if (taskNotificationRevisions.get(task.id) !== revision) return;
-      await cancelTaskNotifications(previousNotificationIds, task.id);
-      if (taskNotificationRevisions.get(task.id) !== revision) return;
-
-      const notificationIds = await scheduleTaskNotifications(task);
-      if (taskNotificationRevisions.get(task.id) !== revision) {
-        await cancelTaskNotifications(notificationIds, task.id);
-        return;
-      }
-      applyNotificationIds(notificationIds);
-    });
-
-  taskNotificationSyncQueue = queued.catch((error) => {
-    console.warn('Tételértesítések frissítési hibája', error);
-  });
-  return queued;
-}
-
-async function syncShoppingNotification(items: ShoppingItem[], active: boolean) {
-  if (Platform.OS !== 'android') return;
-  try {
-    const previousId = await AsyncStorage.getItem(SHOPPING_NOTIFICATION_ID_KEY);
-    if (previousId) {
-      await Notifications.dismissNotificationAsync(previousId).catch(() => undefined);
-      await Notifications.cancelScheduledNotificationAsync(previousId).catch(() => undefined);
-      await AsyncStorage.removeItem(SHOPPING_NOTIFICATION_ID_KEY);
-    }
-    const presented = await Notifications.getPresentedNotificationsAsync().catch(() => []);
-    await Promise.all(presented
-      .filter((notification) => notification.request.content.data?.kind === 'shopping-list')
-      .map((notification) => Notifications.dismissNotificationAsync(notification.request.identifier).catch(() => undefined)));
-
-    const openItems = items.filter((item) => !item.completed);
-    if (!active || openItems.length === 0) return;
-
-    const permission = await Notifications.getPermissionsAsync();
-    if (!permission.granted) return;
-
-    await Notifications.setNotificationChannelAsync('shopping-list', {
-      name: 'Bevásárlólista',
-      description: 'Az aktív bevásárlólista halk, állandó összefoglalója.',
-      importance: Notifications.AndroidImportance.LOW,
-      sound: null,
-      enableVibrate: false,
-      vibrationPattern: null,
-      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
-    });
-
-    const preview = openItems.slice(0, 3).map((item) =>
-      `${item.title}${item.quantity ? ` (${item.quantity})` : ''}`
-    ).join(', ');
-    const remaining = openItems.length - 3;
-    const identifier = await Notifications.scheduleNotificationAsync({
-      identifier: 'fizrutin-shopping-list',
-      content: {
-        title: `Bevásárlólista · ${openItems.length} tétel`,
-        body: `${preview}${remaining > 0 ? ` és még ${remaining}` : ''}`,
-        data: { targetTab: 'Lista', kind: 'shopping-list' },
-        sticky: true,
-        autoDismiss: false,
-        sound: false,
-        priority: Notifications.AndroidNotificationPriority.LOW,
-      },
-      trigger: { channelId: 'shopping-list' },
-    });
-    await AsyncStorage.setItem(SHOPPING_NOTIFICATION_ID_KEY, identifier);
-  } catch (err) {
-    console.warn('Bevásárlólista értesítési hiba', err);
-  }
-}
-
-async function scheduleTaskNotifications(task: Task): Promise<string[]> {
-  // A globális paid csak egyszeri tételeknél jelent végleges lezárást.
-  // Ismétlődőknél a következő előfordulásokhoz továbbra is kell ütemezés.
-  if (!task.recurrence && task.paid) return [];
-  try {
-    const permission = await Notifications.getPermissionsAsync();
-    const finalPermission = permission.granted ? permission : await Notifications.requestPermissionsAsync();
-    if (!finalPermission.granted) return [];
-    if (Platform.OS === 'android') {
-      await Notifications.setNotificationChannelAsync('payments', {
-        name: 'Tételek és emlékeztetők',
-        importance: Notifications.AndroidImportance.DEFAULT,
-      });
-    }
-    const now = getBudapestToday();
-    const year = task.dueYear ?? now.getFullYear();
-    const day = resolveOccurrenceDay(task, year, task.dueMonth);
-    let occurrence: Date | null = new Date(year, task.dueMonth, day, 9, 0, 0);
-    const endDate = task.endDueMonth !== undefined
-      ? new Date(
-          task.endDueYear ?? year,
-          task.endDueMonth,
-          task.endDueDay ?? new Date(task.endDueYear ?? year, task.endDueMonth + 1, 0).getDate(),
-          23,
-          59,
-          59
-        )
-      : null;
-    const occurrences: Date[] = [];
-    const maximumOccurrences = task.recurrence ? 12 : 1;
-    let guard = 0;
-    while (occurrence && occurrences.length < maximumOccurrences && guard < 5000) {
-      if (endDate && occurrence.getTime() > endDate.getTime()) break;
-      const occurrenceKey = toLocalDateKey(occurrence.getFullYear(), occurrence.getMonth(), occurrence.getDate());
-      if (
-        occurrence.getTime() >= now.getTime() &&
-        !isOccurrenceDeleted(task, occurrenceKey) &&
-        !isOccurrencePaid(task, occurrenceKey, occurrence.getFullYear(), occurrence.getMonth())
-      ) {
-        occurrences.push(occurrence);
-      }
-      occurrence = getNextOccurrenceDate(task, occurrence);
-      guard += 1;
-      if (!task.recurrence) break;
-    }
-    const dueNotifications = occurrences.flatMap((dueDate) => {
-      const revealDate = getOccurrenceRevealDate(task, dueDate);
-      revealDate.setHours(9, 0, 0, 0);
-      const notificationDueDate = new Date(dueDate);
-      notificationDueDate.setHours(9, 0, 0, 0);
-      return [
-        { date: notificationDueDate, title: 'Ma esedékes' },
-        ...(revealDate.getTime() < notificationDueDate.getTime()
-          ? [{ date: revealDate, title: 'Újra aktuális' }]
-          : []),
-      ];
-    });
-
-    const seenNotificationTimes = new Set<number>();
-    const notificationDates = dueNotifications
-      .filter((item) => item.date.getTime() > Date.now())
-      .sort((a, b) => a.date.getTime() - b.date.getTime())
-      .filter((item) => {
-        const timestamp = item.date.getTime();
-        if (seenNotificationTimes.has(timestamp)) return false;
-        seenNotificationTimes.add(timestamp);
-        return true;
-      });
-
-    const scheduleResults = await Promise.allSettled(notificationDates.map((item) =>
-      Notifications.scheduleNotificationAsync({
-        content: {
-          title: item.title,
-          body: `${task.title}${task.amount ? ` · ${formatAmount(task.amount)}` : ''}`,
-          data: { taskId: task.id },
-        },
-        trigger: {
-          type: Notifications.SchedulableTriggerInputTypes.DATE,
-          date: item.date,
-          channelId: Platform.OS === 'android' ? 'payments' : undefined,
-        },
-      })
-    ));
-    const rejectedCount = scheduleResults.filter((result) => result.status === 'rejected').length;
-    if (rejectedCount > 0) {
-      console.warn(`${rejectedCount} tételértesítést nem sikerült ütemezni.`);
-    }
-    return scheduleResults.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
-  } catch (err) {
-    console.warn('Értesítés ütemezési hiba', err);
-    return [];
-  }
-}
-
 function parseReceiptCode(data: string): { amount?: number; merchant?: string; date?: string } {
   const result: { amount?: number; merchant?: string; date?: string } = {};
   const assign = (key: string, rawValue: unknown) => {
@@ -7423,6 +6452,7 @@ function normalizeImportedExpense(raw: unknown): Expense | null {
     source: value.source === 'qr' || value.source === 'ocr' ? value.source : 'manual',
     receiptCode: typeof value.receiptCode === 'string' ? value.receiptCode : undefined,
     renewalId: value.renewalId,
+    pendingReceipt: value.pendingReceipt,
     shoppingPurchaseGroupId: typeof value.shoppingPurchaseGroupId === 'string'
       ? value.shoppingPurchaseGroupId.trim()
       : undefined,
@@ -7885,297 +6915,6 @@ function formatDateLabel(date: { dueYear?: number; dueMonth: number; dueDay?: nu
   return `${year}.${month}.${day}`;
 }
 
-function toLocalDateKey(year: number, month: number, day: number) {
-  return `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-}
-
-function toMonthKey(year: number, month: number) {
-  return `${year}-${String(month + 1).padStart(2, '0')}`;
-}
-
-function resolveOccurrenceDay(task: Task, year: number, month: number) {
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const baseDay = task.dueDay ?? 1;
-  return Math.max(1, Math.min(baseDay, daysInMonth));
-}
-
-function getTaskOccurrenceKey(task: Task, year: number, month: number) {
-  return toLocalDateKey(year, month, resolveOccurrenceDay(task, year, month));
-}
-
-function getTaskOccurrenceDatesInMonth(task: Task, year: number, month: number): Date[] {
-  const startYear = task.dueYear ?? year;
-  const startDate = new Date(startYear, task.dueMonth, resolveOccurrenceDay(task, startYear, task.dueMonth));
-  const endDate = task.endDueMonth !== undefined
-    ? new Date(
-        task.endDueYear ?? startYear,
-        task.endDueMonth,
-        Math.min(
-          task.endDueDay ?? new Date(task.endDueYear ?? startYear, task.endDueMonth + 1, 0).getDate(),
-          new Date(task.endDueYear ?? startYear, task.endDueMonth + 1, 0).getDate()
-        )
-      )
-    : null;
-  const monthStart = new Date(year, month, 1);
-  const monthEnd = new Date(year, month + 1, 0);
-  if (monthEnd < startDate || (endDate && monthStart > endDate)) return [];
-
-  if (task.recurrence === 'napi' || task.recurrence === 'heti') {
-    const incrementDays = task.recurrence === 'napi' ? 1 : 7;
-    const first = new Date(startDate);
-    if (first < monthStart) {
-      const elapsedDays = Math.floor((monthStart.getTime() - first.getTime()) / 86_400_000);
-      first.setDate(first.getDate() + Math.ceil(elapsedDays / incrementDays) * incrementDays);
-      while (first < monthStart) first.setDate(first.getDate() + incrementDays);
-    }
-    const occurrences: Date[] = [];
-    for (let current = first; current <= monthEnd && (!endDate || current <= endDate); current = new Date(
-      current.getFullYear(),
-      current.getMonth(),
-      current.getDate() + incrementDays
-    )) {
-      if (current >= monthStart) occurrences.push(current);
-    }
-    return occurrences;
-  }
-
-  const targetIdx = year * 12 + month;
-  const startIdx = startYear * 12 + task.dueMonth;
-  if (targetIdx < startIdx) return [];
-  if (endDate && targetIdx > endDate.getFullYear() * 12 + endDate.getMonth()) return [];
-
-  if (!task.recurrence) {
-    if (task.endDueMonth === undefined && targetIdx !== startIdx) return [];
-  } else {
-    const incrementMonths = task.recurrence === 'havi'
-      ? 1
-      : task.recurrence === 'negyedéves'
-        ? 3
-        : task.recurrence === 'féléves'
-          ? 6
-          : 12;
-    if ((targetIdx - startIdx) % incrementMonths !== 0) return [];
-  }
-
-  const occurrence = new Date(year, month, resolveOccurrenceDay(task, year, month));
-  if (occurrence < startDate || (endDate && occurrence > endDate)) return [];
-  return [occurrence];
-}
-
-function getCoveringPeriodChildren(tasks: Task[], task: Task, year: number, month: number) {
-  if (task.parentTaskId || task.itemType === 'reminder' || task.recurrence !== 'havi') return [];
-  const targetIndex = year * 12 + month;
-  return tasks.filter((child) => {
-    if (child.parentTaskId !== task.id || child.endDueMonth === undefined) return false;
-    const childStartYear = child.dueYear ?? task.dueYear ?? year;
-    const childEndYear = child.endDueYear ?? childStartYear;
-    const startIndex = childStartYear * 12 + child.dueMonth;
-    const endIndex = childEndYear * 12 + child.endDueMonth;
-    if (targetIndex < startIndex || targetIndex > endIndex) return false;
-    return !isOccurrenceDeleted(child, getTaskOccurrenceKey(child, year, month));
-  });
-}
-
-function calculateMonthlyBillSummary(tasks: Task[], year: number, month: number) {
-  const validIds = new Set(tasks.map((task) => task.id));
-  const childrenByParentId = new Map<string, Task[]>();
-  tasks.forEach((task) => {
-    if (!task.parentTaskId) return;
-    const children = childrenByParentId.get(task.parentTaskId);
-    if (children) children.push(task);
-    else childrenByParentId.set(task.parentTaskId, [task]);
-  });
-  return tasks.reduce((summary, task) => {
-    if (task.itemType === 'reminder') return summary;
-    if (task.parentTaskId && !validIds.has(task.parentTaskId)) return summary;
-    if (!task.parentTaskId && task.recurrence === 'havi') {
-      const hasCoveringPeriod = getCoveringPeriodChildren(
-        childrenByParentId.get(task.id) ?? [],
-        task,
-        year,
-        month
-      ).length > 0;
-      if (hasCoveringPeriod) return summary;
-    }
-
-    const amount = task.monthlyAmount ?? task.amount ?? 0;
-    getTaskOccurrenceDatesInMonth(task, year, month).forEach((occurrence) => {
-      const occurrenceKey = toLocalDateKey(year, month, occurrence.getDate());
-      if (isOccurrenceDeleted(task, occurrenceKey)) return;
-      summary.planned += amount;
-      if (isOccurrencePaid(task, occurrenceKey, year, month)) {
-        summary.paid += getOccurrencePaidAmount(task, occurrenceKey, year, month) ?? amount;
-      } else {
-        summary.remaining += amount;
-      }
-    });
-    return summary;
-  }, { planned: 0, paid: 0, remaining: 0 });
-}
-
-function isOccurrenceDeleted(task: Task, occurrenceKey: string) {
-  return task.deletedOccurrences?.[occurrenceKey] === true;
-}
-
-function isOccurrencePaid(task: Task, occurrenceKey: string, year: number, month: number) {
-  if (isOccurrenceDeleted(task, occurrenceKey)) return false;
-  const monthKey = toMonthKey(year, month);
-  return (
-    task.paidByOccurrence?.[occurrenceKey] ??
-    task.paidByMonth?.[occurrenceKey] ??
-    task.paidByMonth?.[monthKey] ??
-    false
-  );
-}
-
-function getOccurrencePaidAmount(task: Task, occurrenceKey: string, year: number, month: number) {
-  if (isOccurrenceDeleted(task, occurrenceKey)) return undefined;
-  const monthKey = toMonthKey(year, month);
-  return task.paidAmounts?.[occurrenceKey] ?? task.paidAmounts?.[monthKey];
-}
-
-function parseIsoDateStrict(value?: string): Date | null {
-  if (!value || typeof value !== 'string') return null;
-  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if ([year, month, day].some((n) => Number.isNaN(n))) return null;
-  if (month < 1 || month > 12) return null;
-  const daysInMonth = new Date(year, month, 0).getDate();
-  if (day < 1 || day > daysInMonth) return null;
-  return new Date(year, month - 1, day);
-}
-
-function toYearMonthKey(year: number, month: number): string {
-  return `${year}-${String(month + 1).padStart(2, '0')}`;
-}
-
-function parseYearMonthKey(key: string): { year: number; month: number } | null {
-  const match = key.match(/^(\d{4})-(\d{2})$/);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const monthNum = Number(match[2]);
-  if (Number.isNaN(year) || Number.isNaN(monthNum) || monthNum < 1 || monthNum > 12) {
-    return null;
-  }
-  return { year, month: monthNum - 1 };
-}
-
-function createDueDateAllocation(occurrenceDate: Date, amount: number): Record<string, number> {
-  const key = toYearMonthKey(occurrenceDate.getFullYear(), occurrenceDate.getMonth());
-  return { [key]: Math.round(amount) };
-}
-
-function createCoverageAllocation(
-  task: Task,
-  occurrenceDate: Date,
-  amount: number
-): Record<string, number> {
-  const roundedAmount = Math.round(amount);
-  if (task.coverageType !== 'period') {
-    return createDueDateAllocation(occurrenceDate, roundedAmount);
-  }
-
-  const start = parseIsoDateStrict(task.coverageStartDate);
-  const end = parseIsoDateStrict(task.coverageEndDate);
-  if (!start || !end || end < start) {
-    return createDueDateAllocation(occurrenceDate, roundedAmount);
-  }
-
-  const mode = task.allocationMode ?? 'dueDateOnly';
-  if (mode === 'dueDateOnly') {
-    return createDueDateAllocation(occurrenceDate, roundedAmount);
-  }
-
-  const monthSegments: Array<{ year: number; month: number; days: number }> = [];
-  let segmentCursor = new Date(start.getFullYear(), start.getMonth(), 1);
-
-  while (
-    segmentCursor.getFullYear() < end.getFullYear() ||
-    (segmentCursor.getFullYear() === end.getFullYear() &&
-      segmentCursor.getMonth() <= end.getMonth())
-  ) {
-    const segYear = segmentCursor.getFullYear();
-    const segMonth = segmentCursor.getMonth();
-    const monthStart = new Date(segYear, segMonth, 1);
-    const monthEnd = new Date(segYear, segMonth + 1, 0);
-    const rangeStart = start > monthStart ? start : monthStart;
-    const rangeEnd = end < monthEnd ? end : monthEnd;
-    const msPerDay = 24 * 60 * 60 * 1000;
-    const days = Math.floor((rangeEnd.getTime() - rangeStart.getTime()) / msPerDay) + 1;
-
-    if (days > 0) {
-      monthSegments.push({ year: segYear, month: segMonth, days });
-    }
-
-    segmentCursor = new Date(segYear, segMonth + 1, 1);
-  }
-
-  if (monthSegments.length === 0) {
-    return createDueDateAllocation(occurrenceDate, roundedAmount);
-  }
-
-  const allocations: Record<string, number> = {};
-  if (mode === 'equalMonthlySplit') {
-    const monthCount = monthSegments.length;
-    const base = Math.floor(roundedAmount / monthCount);
-    let assigned = 0;
-    monthSegments.forEach((segment, index) => {
-      const key = toYearMonthKey(segment.year, segment.month);
-      const value = index === monthCount - 1 ? roundedAmount - assigned : base;
-      allocations[key] = value;
-      assigned += value;
-    });
-    return allocations;
-  }
-
-  // proratedByDays: inclusive day-count based split with last-month remainder correction.
-  const totalDays = monthSegments.reduce((sum, segment) => sum + segment.days, 0);
-  let assigned = 0;
-  monthSegments.forEach((segment, index) => {
-    const key = toYearMonthKey(segment.year, segment.month);
-    if (index === monthSegments.length - 1) {
-      allocations[key] = roundedAmount - assigned;
-      return;
-    }
-    const value = Math.round((roundedAmount * segment.days) / totalDays);
-    allocations[key] = value;
-    assigned += value;
-  });
-
-  return allocations;
-}
-
-function buildFinancialAllocationForOccurrence(
-  task: Task,
-  occurrenceDate: Date,
-  plannedAmount: number,
-  paidAmount: number | undefined,
-  statisticsBasis: StatisticsBasis,
-  occurrenceKey: string
-): { planned: Record<string, number>; paid: Record<string, number> } | null {
-  // Reminder nem pénzügyi tétel.
-  if (task.itemType === 'reminder') return null;
-  // Törölt előfordulás semmilyen nézetben ne számítson.
-  if (isOccurrenceDeleted(task, occurrenceKey)) return null;
-
-  const dueDateTask: Task = {
-    ...task,
-    coverageType: 'none',
-    allocationMode: 'dueDateOnly',
-  };
-  const basisTask = statisticsBasis === 'coveragePeriod' ? task : dueDateTask;
-
-  return {
-    planned: createCoverageAllocation(basisTask, occurrenceDate, plannedAmount),
-    paid:
-      paidAmount !== undefined
-        ? createCoverageAllocation(basisTask, occurrenceDate, paidAmount)
-        : createCoverageAllocation(basisTask, occurrenceDate, 0),
-  };
-}
 
 function areAllocationsEqual(actual: Record<string, number>, expected: Record<string, number>): boolean {
   const actualKeys = Object.keys(actual).sort();
@@ -8792,15 +7531,6 @@ function runPaymentRecurrenceSelfTests(): Array<{ id: string; pass: boolean; det
   ];
 }
 
-function getTaskYear(task: Task, refDate: Date): number {
-  // Ha az évet kifejezetten megadták, használd azt
-  if (task.dueYear) return task.dueYear;
-
-  const currentYear = refDate.getFullYear();
-  const currentMonth = refDate.getMonth();
-  // Tasks have no stored year; place them in the nearest occurrence within the rolling window.
-  return task.dueMonth < currentMonth ? currentYear + 1 : currentYear;
-}
 
 function toDateOnly(value: Date): Date {
   return new Date(value.getFullYear(), value.getMonth(), value.getDate());
@@ -9824,6 +8554,7 @@ const styles = StyleSheet.create({
   listSectionHeader: {
     marginTop: 8,
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
@@ -9848,19 +8579,21 @@ const styles = StyleSheet.create({
   shoppingItemTitleRow: {
     width: '100%',
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'flex-start',
     gap: 10,
   },
   shoppingItemTitle: {
-    flex: 1,
-    minWidth: 0,
+    flexGrow: 1,
+    flexBasis: 135,
+    flexShrink: 1,
     color: colors.text,
     fontSize: 16,
     lineHeight: 21,
     fontFamily: 'SpaceGrotesk_600SemiBold',
   },
   shoppingItemPrice: {
-    flexShrink: 0,
+    maxWidth: '100%',
     color: colors.accent,
     fontSize: 14,
     lineHeight: 20,
@@ -10174,6 +8907,7 @@ const styles = StyleSheet.create({
   },
   inlineActions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 18,
     marginTop: 10,
   },
@@ -10739,7 +9473,7 @@ const styles = StyleSheet.create({
     gap: 16,
   },
   monthColumn: {
-    minWidth: 280,
+    minWidth: 240,
     maxWidth: 400,
     backgroundColor: colors.surface,
     borderRadius: 20,
@@ -10780,11 +9514,14 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   dayPickerRow: {
-    marginBottom: 10,
+    flexGrow: 0,
+    flexShrink: 0,
+    marginBottom: 2,
   },
   dayChip: {
-    width: 30,
-    height: 30,
+    minWidth: 34,
+    minHeight: 34,
+    paddingHorizontal: 5,
     borderRadius: 15,
     borderWidth: 1,
     borderColor: colors.border,
@@ -11396,6 +10133,8 @@ const styles = StyleSheet.create({
     borderLeftColor: colors.accent,
   },
 });
+
+export type AppStyles = typeof styles;
 
 export default function RootApp() {
   return (

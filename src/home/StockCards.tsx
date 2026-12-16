@@ -124,7 +124,7 @@ export type PurchaseSummary = { amount?: number; linkedReceipt: boolean; unprice
 
 export const RequestCard = memo(function RequestCard({ request, summary, item, path, open, today, openShopping, direct }: Open & {
   request: Procurement; summary?: PurchaseSummary; today: string; item?: InventoryItem; path?: string;
-  openShopping: () => void; direct: (request: Procurement, action: 'list' | 'resume') => void;
+  openShopping: (requestId?: string) => void; direct: (request: Procurement, action: 'list' | 'resume') => void;
 }) {
   const status = effectiveStatus(request, today);
   const active = isOpen(request);
@@ -163,7 +163,7 @@ export const RequestCard = memo(function RequestCard({ request, summary, item, p
     {active && <View style={s.wrap}>
       {deferred ? <Button label="Folytatás" icon="play-outline" grow tone="accent" onPress={() => direct(request, 'resume')} /> : <>
         {!request.ordered && (request.listed ?
-          <Button label="Lista megnyitása" icon="cart-outline" grow onPress={openShopping} /> :
+          <Button label="Listatétel megnyitása" icon="cart-outline" grow onPress={()=>openShopping(request.id)} /> :
           <Button label="Listára" icon="cart-plus" grow onPress={() => direct(request, 'list')} />)}
         {!request.ordered && <Button label="Megrendelve" icon="truck-outline" grow onPress={() => action('order')} />}
         <Button label="Átvettem" icon="check" grow tone="accent" onPress={() => action('receive')} />
@@ -178,7 +178,7 @@ export const RequestCard = memo(function RequestCard({ request, summary, item, p
         {!request.ordered && <Button label="Halasztás" icon="clock-outline" grow onPress={() => action('defer')} />}
         <Button label="Igény törlése" icon="delete-outline" grow tone="danger" onPress={() => action('cancel')} />
       </View>}
-      {request.received > 0 && <Button label="Vásárlások megnyitása" icon="cart-outline" onPress={openShopping} />}
+      {request.received > 0 && <Button label="Vásárlások megnyitása" icon="cart-outline" onPress={()=>openShopping(request.id)} />}
     </Fold>
   </View>;
 });

@@ -1,25 +1,14 @@
 require('./register-ts.cjs');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const ts = require('typescript');
+const loadAppLogic = require('./load-app-logic.cjs');
 const {test} = require('node:test');
 const {emptyHome, changeStock, changeDeadline, validateHome} = require('../src/home/ledger');
 const {completeShopping, saveItem, archiveItem, undoShopping, syncShoppingDetails} = require('../src/home/stock');
 const {saveRenewal, newDeadline, saveDeadline, getAssetDates} = require('../src/home/deadlines');
 
-// Az App.tsx tényleges, UI-tól független függvényeit futtatjuk. A képernyőket,
-// natív csomagokat és mellékhatásaikat nem kell Node alatt imitálni.
-const file = fs.readFileSync(require.resolve('../App.tsx'),'utf8');
-const source = ts.createSourceFile('App.tsx',file,ts.ScriptTarget.Latest,true);
-const body = source.statements.filter(node =>
-  (ts.isFunctionDeclaration(node) && !['App','RootApp'].includes(node.name?.text))
-  || (ts.isVariableStatement(node) && /^(let (taskStatusSnapshot|cached)|const (months|monthFromLabels) )/.test(node.getText()))
-).map(n=>n.getText()).join('\n');
 const selfTests = ['CoverageAllocation','MonthlyBillSummary','PaymentRecurrence','ShoppingPurchase','ReceiptParser'].map(k=>'run'+k+'SelfTests');
 const names = [...selfTests,'parseBackup','createBackupPayload','buildShoppingPurchaseGroups','normalizeTasks'];
-const code = ts.transpileModule(body+'\nreturn {'+names.join(',')+'};',
-  {fileName:'App.tsx',compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
-const api = new Function('validateHome','emptyHome',code)(validateHome,emptyHome);
+const api = loadAppLogic(names,{validateHome,emptyHome});
 for(const name of selfTests) test('33 – '+name,()=>{
   const results=api[name]();
   assert.ok(results.length);
@@ -56,6 +45,156 @@ test('29 – v9 és régi részleges mentés',()=>{
   assert.deepEqual(api.parseBackup([task],settings,existing).home,existing.home);
 });
 
+const {requestAction, receive, resizeShopping, deleteShopping} = require('../src/home/stock');
+const {indexAssetDates} = require('../src/home/deadlines');
+const {plain} = require('../src/home/types');
+const {needsExternalCopy, confirmExternalCopy, alreadyBackedUp, recoveryEntry, beforeRestoreKey} = require('../src/home/backupPolicy');
+const reload = data=>{
+  const result = api.parseBackup(payload(data),settings,empty);
+  return {home:result.home,shopping:result.shoppingList,expenses:result.expenses};
+};
+const total = data => {
+  const links=new Set(data.expenses.map(e=>e.shoppingPurchaseGroupId));
+  return data.expenses.reduce((n,e)=>n+e.amount,0)+api.buildShoppingPurchaseGroups(data.shopping)
+    .reduce((n,g)=>n+(links.has(g.id)?0:g.totalAmount||0),0);
+};
+
+test('Nyugta: újraindítás, import, külön vásárlás, törlés és helyreállítás',()=>{
+  let original=fresh();
+  const id=original.shopping[0].id;
+  let data=reload(changeStock(original,s=>undoShopping(s,id)));
+  const bad=payload(data);
+  bad.expenses.at(-1).pendingReceipt.rows[0].request='missing';
+  assert.throws(()=>api.parseBackup(bad,settings,empty));
+  let choice;
+  const restored=changeStock(data,s=>completeShopping(s,[id],'2026-03-01'),undefined,c=>choice=c);
+  assert.equal(choice.before,data);
+  assert.equal(choice.restored,restored);
+  assert.equal(total(reload(restored)),total(original));
+  assert.equal(restored.shopping[0].purchaseGroupId,'group');
+  assert.equal(restored.shopping[0].purchasedOn,'2026-02-02');
+  assert.equal(restored.home.stock.items.find(i=>i.id==='a').lastPurchaseDate,'2026-02-02');
+  assert.equal(total(reload(choice.separate)),total(original)+400);
+  assert.equal(choice.separate.expenses.at(-1).pendingReceipt,undefined);
+  assert.equal(total(reload(changeStock(original,s=>deleteShopping(s,id)))),total(original));
+});
+
+test('Közös nyugta: csak a visszavont sor kerül vissza, azonos ár és nap nem köt össze másik sort',()=>{
+  const row = id=>({title:'Teszt',amount:250,category:'egyéb',id,createdAt:'2026-01-01T10:00:00Z',completed:false});
+  const day='2026-01-01';
+  let data=changeStock({...empty,shopping:[row('a'),row('b'),row('c')]},s=>completeShopping(s,['a','b'],day,'g'));
+  data.expenses=[{id:'one',merchant:'Bolt',amount:500,source:'manual',category:'egyéb',purchasedAt:day,shoppingPurchaseGroupId:'g'}];
+  data=reload(changeStock(data,s=>undoShopping(s,'a')));
+  const edited=changeStock({...data,shopping:data.shopping.map(r=>r.id==='a'?{...r,amount:undefined,quantity:'8 db'}:r)},
+    s=>completeShopping(s,['a'],day));
+  assert.equal(edited.shopping.find(r=>r.id==='a').amount,undefined);
+  const mixed=reload(changeStock(data,s=>completeShopping(s,['a','c'],day)));
+  assert.equal(total(mixed),750);
+  assert.equal(mixed.shopping.filter(r=>r.purchaseGroupId==='g').length,2);
+  data=reload(changeStock(data,s=>undoShopping(s,'b')));
+  assert.equal(total(reload(changeStock(data,s=>completeShopping(s,['a','b'],day)))),500);
+  assert.equal(total(reload(changeStock(data,s=>deleteShopping(s,'a')))),500);
+});
+
+test('Megrendelés részátvétele: a dátum és az egységár visszaáll új sorazonosítónál is',()=>{
+  let data=changeStock(empty,s=>saveItem(s,{title:'A',autoList:true,minimum:1,target:5},'a'));
+  const id=data.shopping[0].procurementId;
+  assert.throws(()=>changeStock(data,s=>receive(s,id,2,400,'2099-01-01')),/jövőbeli/);
+  assert.throws(()=>changeStock(data,s=>completeShopping(s,[s.shopping[0].id],'2099-01-01')),/jövőbeli/);
+  data=changeStock(data,s=>resizeShopping({...s,shopping:s.shopping.map(r=>({...r,amount:500}))},s.shopping[0].id,4));
+  assert.equal(data.shopping[0].amount,undefined);
+  data=changeStock(data,s=>requestAction(s,id,'order','2099-01-01'));
+  data=changeStock(data,s=>receive(s,id,2,400,'2026-02-02'));
+  const row=data.shopping[0];
+  data.expenses=[{id:'receipt',merchant:'Teszt',category:'egyéb',amount:400,purchasedAt:row.purchasedOn,source:'manual',shoppingPurchaseGroupId:row.purchaseGroupId}];
+  data=reload(changeStock(data,s=>undoShopping(s,row.id)));
+  data=reload(changeStock(data,s=>receive(s,id,2,undefined,'2026-02-10')));
+  assert.notEqual(row.id,data.shopping[0].id);
+  assert.equal(total(data),400);
+  assert.equal(data.home.stock.items[0].lastUnitPrice,200);
+  assert.equal(data.home.stock.items[0].lastPurchaseDate,row.purchasedOn);
+});
+
+test('Két egyforma mennyiségű részlet: nyugtaválasztás, összevont átvétel csak jóváhagyással',()=>{
+  let data=changeStock(empty,s=>saveItem(s,{title:'A',autoList:true,minimum:1,target:4},'a'));
+  const id=data.shopping[0].procurementId;
+  data=changeStock(data,s=>requestAction(s,id,'order'));
+  for (const amount of [100,200]) {
+    data=changeStock(data,s=>receive(s,id,2,amount,'2026-03-03'));
+    const row=data.shopping.find(r=>r.amount===amount);
+    data.expenses=[...data.expenses,{id:'receipt'+amount,merchant:'Bolt',category:'egyéb',amount,
+      purchasedAt:row.purchasedOn,source:'manual',shoppingPurchaseGroupId:row.purchaseGroupId}];
+  }
+  for (const row of data.shopping) data=reload(changeStock(data,s=>undoShopping(s,row.id)));
+  const together=s=>receive(s,id,4,300,'2026-03-04');
+  assert.throws(()=>changeStock(data,together),/nyugta/);
+  let choice;
+  assert.equal(changeStock(data,together,undefined,c=>choice=c),data);
+  assert.ok(!choice.restored);
+  assert.equal(total(reload(choice.separate)),600);
+  assert.equal(choice.separate.expenses.some(e=>e.pendingReceipt),false);
+  changeStock(data,s=>receive(s,id,2,undefined,'2026-03-04'),undefined,c=>choice=c);
+  assert.equal(choice.alternatives.length,2);
+  for (const option of choice.alternatives) {
+    const first=reload(option.restore());
+    assert.equal(first.shopping[0].amount,option.receipt.amount);
+    const second=reload(changeStock(first,s=>receive(s,id,2,undefined,'2026-03-04')));
+    assert.equal(total(second),300);
+    assert.equal(new Set(second.shopping.map(r=>r.purchaseGroupId)).size,2);
+  }
+});
+
+test('Ékezetfüggetlen keresés és garanciaindex',()=>{
+  assert.equal(plain('  ŐRÜLT ütvefúró '),'orult utvefuro');
+  const docs=fresh().home.documents;
+  assert.deepEqual(indexAssetDates(docs).get('b'),getAssetDates(docs,'b'));
+});
+
+test('Megosztás nem igazol külső mentést, sikertelen megerősítés nem halaszt',async()=>{
+  const stamp='2026-01-01T00:00:00Z';
+  let confirmed=null;
+  assert.ok(needsExternalCopy(confirmed));
+  await assert.rejects(confirmExternalCopy(stamp,async()=>{throw Error('megszakítva')}));
+  assert.ok(needsExternalCopy(confirmed));
+  confirmed=await confirmExternalCopy(stamp,async()=>{});
+  assert.equal(needsExternalCopy(confirmed,Date.parse(stamp)+89*86400000),false);
+  assert.equal(needsExternalCopy(confirmed,Date.parse(stamp)+90*86400000),true);
+  assert.ok(alreadyBackedUp('a','a',true,true));
+  for (const args of [['b','a',true,true],['a','a',false,true],['a','a',true,false],[null,null,true,true]])
+    assert.ok(!alreadyBackedUp(...args));
+});
+
+test('v9 teljes import: megszakításkor az eredeti adat, siker után az előző v10 másolat tölthető vissza',async()=>{
+  const {createLedgerStorage,readLedgerStorage}=require('../src/home/persistLedger');
+  const {createStorage}=require('../src/home/storage');
+  const disk=new Map();
+  let fail=false;
+  const store={
+    async getItem(k){return disk.get(k)??null}, async setItem(k,v){if(fail) throw Error('áramszünet');disk.set(k,v)},
+    async multiGet(keys){return keys.map(k=>[k,disk.get(k)??null])},
+    async multiSet(entries){entries.forEach(([k,v])=>disk.set(k,v))},async multiRemove(keys){keys.forEach(k=>disk.delete(k))},
+  };
+  const db=createStorage(store), writer=createLedgerStorage(db.multiSet);
+  const data=fresh(), check=value=>api.parseBackup(value,settings,data);
+  await writer.write(data,true);
+  assert.throws(()=>recoveryEntry(payload(data),check,10));
+  assert.throws(()=>recoveryEntry({...payload(data),home:null},check,20000000));
+  const entry=recoveryEntry(payload(data),check,20000000);
+  const older=payload(empty);
+  older.version=9;
+  delete older.home;
+  const parsed=check(older);
+  const next={home:parsed.home,shopping:parsed.shoppingList,expenses:parsed.expenses};
+  fail=true;
+  await assert.rejects(writer.write(next,true,[entry]));
+  assert.equal((await readLedgerStorage(createStorage(store))).home.stock.items.length,2);
+  fail=false;
+  await writer.write(next,true,[entry]);
+  const reopened=createStorage(store);
+  assert.equal((await readLedgerStorage(reopened)).home.stock.items.length,0);
+  assert.ok(await reopened.hasItem(beforeRestoreKey));
+  assert.deepEqual(json(check(JSON.parse(await reopened.getItem(beforeRestoreKey))).home),json(data.home));
+});
 test('30,32 – v10 visszaállítás, helyi értesítések kihagyása és összekapcsolt költések',()=>{
   const data=fresh(), saved=payload(data);
   assert.equal(saved.version,10);

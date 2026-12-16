@@ -268,6 +268,20 @@ export function removeDeadline(book: DeadlineBook, key: string): DeadlineBook {
   };
 }
 
+export function indexAssetDates(state: DeadlineState): Map<string,AssetDates> {
+  const index = new Map<string, AssetDates>();
+  for (const w of state.warrantyStarts ?? []) index.set(w.itemId,{itemId:w.itemId,warrantyStart:w.start});
+  for (const d of state.deadlines) {
+    if (!d.itemId || !d.link) continue;
+    const itemId = d.itemId;
+    const dates = index.get(itemId) ?? {itemId};
+    index.set(itemId, d.link === 'warranty'
+      ? {...dates,warrantyStart:d.start ?? dates.warrantyStart,warrantyId:d.id,warrantyEnd:d.due}
+      : {...dates,maintenance:d.due,maintenanceId:d.id});
+  }
+  return index;
+}
+
 export function getAssetDates(state: DeadlineState, itemId: string): AssetDates {
   const warranty = state.deadlines.find(d => d.itemId === itemId && d.link === 'warranty');
   const service = state.deadlines.find(d => d.itemId === itemId && d.link === 'maintenance');

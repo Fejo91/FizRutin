@@ -17,7 +17,7 @@ type Props = StockData & Pick<EditorProps, 'apply'> & {
   page: Page; filter?: string; focusId?: string; today: string; expenses: Expense[];
   assetDates: (itemId: string) => AssetDates;
   openDeadline: (id: string) => void; openRequest: (id: string) => void;
-  openItemsAt: (id: string) => void; openShopping: () => void;
+  openItemsAt: (id: string) => void; openShopping: (requestId?: string) => void;
 };
 type Row = InventoryItem | Procurement | StorageLocation | StockMovement;
 type Feedback = { message: string; error?: boolean; undo?: string };
@@ -241,7 +241,7 @@ export default function StockScreen({
       {locations && <Button label="Új hely" icon="plus" tone="primary" grow onPress={() => open({ type: 'location' })} />}
       <Button label={filtering ? 'Bezárás' : 'Szűrők'} icon="tune-variant" tone={filtering || selected ? 'accent' : 'normal'}
         grow onPress={() => showFilters(!filtering)} />
-      {requests && <Button icon="cart-outline" iconOnly label="Bevásárlólista megnyitása" onPress={openShopping} />}
+      {requests && <Button icon="cart-outline" iconOnly label="Bevásárlólista megnyitása" onPress={() => openShopping()} />}
     </View>
     <Search value={query} set={search} placeholder="Név, kategória vagy hely" />
     {filtering && <View style={s.inset}>

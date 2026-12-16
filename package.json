@@ -9,7 +9,9 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "test:notifications": "node scripts/test-payment-summary.cjs",
-    "test:home": "node --test scripts/test-storage.cjs scripts/test-deadlines.cjs scripts/test-stock.cjs scripts/test-alerts.cjs scripts/test-home-integration.cjs",
+    "test:home": "node --test scripts/test-storage.cjs scripts/test-deadlines.cjs scripts/test-stock.cjs scripts/test-alerts.cjs scripts/test-home-integration.cjs scripts/test-finance.cjs",
+    "bench:storage": "node scripts/bench-storage.cjs",
+    "bench:finance": "node scripts/bench-finance.cjs",
     "test": "npm run test:notifications && npm run test:home",
     "check": "npm run typecheck && expo export --platform web --output-dir .expo-export-check"
   },

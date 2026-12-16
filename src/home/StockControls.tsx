@@ -5,12 +5,12 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
+import { plain } from './types';
 
 type SymbolName = React.ComponentProps<typeof Icon>['name'];
 export type Option = { value: string; label: string };
 export const optionsOf = (names: readonly string[]): Option[] => names.map(value => ({ value, label: value }));
-export const plain = (s?: string) =>
-  (s || '').toLocaleLowerCase('hu-HU').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+export { plain };
 const number = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 3 });
 export const qty = (n: number, unit: string) => number.format(n) + ' ' + unit;
 export const inputNumber = (n?: number) => n === undefined ? '' : String(n).replace('.', ',');

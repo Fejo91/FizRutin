@@ -1,7 +1,8 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { FlatList, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
-import { money } from './types';
+import { money, plain } from './types';
+import type { DeadlineAlertStatus } from './alerts';
 import type { Expense } from './types';
 import {
   daysLeft, deadlineLabel, matchesDeadline, newDeadline, removeDeadline, saveDeadline,
@@ -11,6 +12,8 @@ import { Button, color, Selector, Sheet, s } from './DeadlineControls';
 import { CategoryEditor, DeadlineEditor, errorText, RenewalEditor } from './DeadlineEditors';
 
 type Props = {
+  statuses: ReadonlyMap<string,DeadlineAlertStatus>;
+  calendar: (date:string,id:string)=>void;
   filter?:string;
   focusId?:string;
   state:DeadlineState;
@@ -36,7 +39,8 @@ function indicator(left:number) {
   return {tint:color.green,icon:'calendar-check-outline'} as const;
 }
 
-const DeadlineCard = React.memo(function DeadlineCard({d,today,category,asset,expanded,toggle,edit,archive}:{
+const DeadlineCard = React.memo(function DeadlineCard({d,today,category,asset,expanded,toggle,edit,archive,status,calendar}:{
+  status?: DeadlineAlertStatus; calendar: Props['calendar'];
   d:Deadline; today:string; category?:string; asset?:string; expanded:boolean;
   toggle:(id:string)=>void; edit:(form:Form)=>void; archive:(record:Deadline)=>void;
 }) {
@@ -85,6 +89,11 @@ const DeadlineCard = React.memo(function DeadlineCard({d,today,category,asset,ex
             : 'Értesítések kikapcsolva'}
         </Text>
       </View>
+      {!d.archived && d.enabled && <>
+        <Text style={s.meta}>{status?.next ? 'Következő ütemezett értesítés · '+status.next : 'Nincs igazolt jövőbeli értesítés.'}</Text>
+        {!!status?.error && <Text style={[s.meta,{color:color.warning}]}>{status.error}</Text>}
+      </>}
+      {!d.archived && <Button label="Ugrás a naptárban" icon="calendar-outline" action={()=>calendar(d.due,d.id)}/>}
       {archivedWithItem && <Text style={s.meta}>A visszaállításhoz először aktiváld a tárgyat a leltárban.</Text>}
       <View style={s.row}>
         {d.archived && <Button label="Szerkesztés" icon="pencil-outline" action={()=>edit({kind:'edit',record:d})}/>}
@@ -107,7 +116,7 @@ const DeadlineCard = React.memo(function DeadlineCard({d,today,category,asset,ex
   </View>;
 });
 
-export default function DeadlineScreen({filter,focusId,state,today,items,apply}:Props) {
+export default function DeadlineScreen({filter,focusId,state,today,items,apply,statuses,calendar}:Props) {
   const [query,setQuery]=useState('');
   const [status,setStatus]=useState(()=>focusId && state.deadlines.find(d=>d.id===focusId)?.archived
     ? 'archived' : filter ?? 'active');
@@ -125,13 +134,13 @@ export default function DeadlineScreen({filter,focusId,state,today,items,apply}:
   const categories=useMemo(()=>new Map(state.categories.map(c=>[c.id,c.title])),[state.categories]);
   const assets=useMemo(()=>new Map(items.map(item=>[item.id,item.title])),[items]);
   const shown=useMemo(()=>{
-    const needle=query.trim().toLocaleLowerCase('hu-HU');
+    const needle=plain(query);
     return state.deadlines.filter(d=>{
       if (focus) return d.id===focus;
       if (!matchesDeadline(d,status,today) || (category && d.categoryId!==category)) return false;
       if (!needle) return true;
-      return [d.title,d.note,d.place,d.related,d.itemId && assets.get(d.itemId),categories.get(d.categoryId)]
-        .join(' ').toLocaleLowerCase('hu-HU').includes(needle);
+      return plain([d.title,d.note,d.place,d.related,d.itemId && assets.get(d.itemId),categories.get(d.categoryId)]
+        .join(' ')).includes(needle);
     }).sort((a,b)=>(reverse?-1:1)*a.due.localeCompare(b.due) || a.title.localeCompare(b.title,'hu'));
   },[state.deadlines,query,status,today,category,reverse,assets,categories,focus]);
   const archive=useCallback((record:Deadline)=>{
@@ -153,8 +162,9 @@ export default function DeadlineScreen({filter,focusId,state,today,items,apply}:
   }
   const renderCard = useCallback(({item}:{item:Deadline})=><DeadlineCard
     d={item} today={today} category={categories.get(item.categoryId)} asset={item.itemId ? assets.get(item.itemId) : undefined}
+    status={statuses.get(item.id)} calendar={calendar}
     expanded={expanded===item.id} edit={edit} archive={archive} toggle={toggle}/>,
-    [today,categories,assets,expanded,edit,archive,toggle]);
+    [today,categories,assets,expanded,edit,archive,toggle,statuses,calendar]);
   function reset() {
     setStatus('active');setQuery('');setCategory('');setAdvanced(false);setFocus(undefined);setFeedback('');
   }

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { BackHandler, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
-import { getAssetDates, matchesDeadline, deadlineLabel, daysLeft, type Deadline } from './deadlines';
+import { indexAssetDates, matchesDeadline, deadlineLabel, daysLeft, type Deadline } from './deadlines';
 import { stockCounts } from './stock';
 import type { Home, Ledger, Preferences } from './ledger';
 import { Button, colors as c, Field, s } from './StockControls';
@@ -18,7 +18,8 @@ const pages = {
 export type HomeRoute = {page: keyof typeof pages; filter?: string; focusId?: string};
 type Props = {
   initial: HomeRoute; ledger: Ledger; today: string;
-  back: () => void; openShopping: () => void;
+  back: () => void; openShopping: (requestId?:string) => void;
+  active: boolean; calendar: (date:string,id:string)=>void;
   applyStock: React.ComponentProps<typeof StockScreen>['apply'];
   applyDeadline: React.ComponentProps<typeof DeadlineScreen>['apply'];
   notifications: ReturnType<typeof useHomeNotifications>;
@@ -93,33 +94,35 @@ function NotificationSettings({prefs,save,notifications}: {
         <Text style={[s.note, notifications.warning && {color:c.warn}]}>{notifications.status}</Text>
         {Platform.OS === 'android' && <>
           <Button label="Értesítési engedély" icon="bell-outline" onPress={notifications.requestAccess}/>
-          <Button label="Ellenőrzés és újraépítés" icon="refresh" onPress={notifications.rebuild}/>
+          <Button label="Ellenőrzés és javítás" icon="refresh" onPress={notifications.rebuild}/>
         </>}
       </View>
     </ScrollView>
   </KeyboardAvoidingView>;
 }
 
-export default function HomeScreen({initial,ledger,today,back,openShopping,applyStock,applyDeadline,notifications,savePreferences}:Props) {
+export default function HomeScreen({active,calendar,initial,ledger,today,back,openShopping,applyStock,applyDeadline,notifications,savePreferences}:Props) {
   const {home,expenses,shopping} = ledger;
   const [history,setHistory] = useState<HomeRoute[]>(()=>initial.page==='dashboard' ? [initial] : [{page:'dashboard'},initial]);
-  const {page,filter,focusId} = history[history.length-1];
+  const {page} = history[history.length-1];
   const push = useCallback((target:HomeRoute) => setHistory(stack=>[...stack,target]), []);
   const openItemsAt = useCallback((id:string)=>push({page:'items',filter:'location:'+id}),[push]);
   const openRequest = useCallback((id:string)=>push({page:'requests',focusId:id}),[push]);
   const openDeadline = useCallback((id:string)=>push({page:'deadlines',focusId:id}),[push]);
-  const assetDates = useCallback((id:string)=>getAssetDates(home.documents,id),[home.documents]);
+  const assets = useMemo(()=>indexAssetDates(home.documents),[home.documents]);
+  const assetDates = useCallback((itemId:string)=>assets.get(itemId) ?? {itemId},[assets]);
   const goBack = () => history.length > 1 ? setHistory(stack=>stack.slice(0,-1)) : back();
   const {width,fontScale} = useWindowDimensions();
   const stats = useMemo(()=>indicators(home,today), [home,today]);
   const activeItems = useMemo(()=>home.stock.items.filter(i=>!i.archived),[home.stock.items]);
   useEffect(()=>{
+    if (!active) return;
     const listener = BackHandler.addEventListener('hardwareBackPress',()=>{
       goBack();
       return true;
     });
     return ()=>listener.remove();
-  },[history,back]);
+  },[active,history,back]);
   const tiles: [string,number,Symbol,string,HomeRoute['page'],string][] = [
     ['Lejárt határidő',stats.overdue,'calendar-alert',c.red,'deadlines','overdue'],
     ['90 napon belül lejár',stats.soon,'calendar-clock-outline',c.warn,'deadlines','soon'],
@@ -128,7 +131,6 @@ export default function HomeScreen({initial,ledger,today,back,openShopping,apply
     ['Beszerzendő',stats.needed,'cart-outline',c.blue,'requests','needed'],
     ['Átvételre vár',stats.ordered,'truck-outline',c.mint,'requests','ordered'],
   ];
-  const key = [page,filter,focusId,history.length].join('/');
   return <SafeAreaView style={s.sheet} edges={['top','left','right']}>
     <View style={s.sheetInner}>
       <View style={s.sheetHead}>
@@ -137,7 +139,10 @@ export default function HomeScreen({initial,ledger,today,back,openShopping,apply
         {page!=='alerts' && <Button label="Otthoni értesítések" icon="bell-outline" iconOnly
           tone={notifications.warning?'danger':'normal'} onPress={()=>push({page:'alerts'})}/>}
       </View>
-      {page==='dashboard' ? <ScrollView contentContainerStyle={s.list}>
+      {history.map(({page,filter,focusId},index) => {
+        const key = [page,filter,focusId,index].join('/');
+        return <Layer key={key} visible={index===history.length-1 && active}>
+        {page==='dashboard' ? <ScrollView contentContainerStyle={s.list}>
         {notifications.warning && <Pressable accessibilityRole="button" onPress={()=>push({page:'alerts'})} style={[styles.tile,s.row]}>
           <Icon name="bell-alert-outline" color={c.warn} size={22}/>
           <Text style={[s.flex,s.note,{color:c.warn}]}>{notifications.status}</Text>
@@ -167,24 +172,33 @@ export default function HomeScreen({initial,ledger,today,back,openShopping,apply
           </View>
           <Icon name="chevron-right" color={c.muted} size={20}/>
         </Pressable>)}
-        <Button label="Bevásárlólista megnyitása" icon="cart-outline" onPress={openShopping}/>
+        <Button label="Bevásárlólista megnyitása" icon="cart-outline" onPress={()=>openShopping()}/>
         <Pressable accessibilityRole="button" style={[styles.tile,s.row]} onPress={()=>push({page:'alerts'})}>
           <Icon name="bell-outline" color={notifications.warning?c.warn:c.blue} size={22}/>
           <View style={s.flex}><Text style={s.label}>Értesítések</Text>
-            <Text style={s.note}>{notifications.warning ? 'Engedélyek és újraépítés' : notifications.status}</Text></View>
+            <Text style={s.note}>{notifications.warning ? 'Engedélyek és javítás' : notifications.status}</Text></View>
           <Icon name="chevron-right" color={c.muted} size={20}/>
         </Pressable>
       </ScrollView> : page==='alerts' ?
         <NotificationSettings prefs={home.alerts} save={savePreferences} notifications={notifications}/>
         : page==='deadlines' ? <DeadlineScreen key={key} state={home.documents} today={today} filter={filter}
-          focusId={focusId} expenses={expenses} items={activeItems} apply={applyDeadline}/>
+          statuses={notifications.deadlineStatus} calendar={calendar} focusId={focusId} expenses={expenses} items={activeItems} apply={applyDeadline}/>
         : <StockScreen key={key} page={page} filter={filter} focusId={focusId}
           stock={home.stock} expenses={expenses} shopping={shopping} today={today} apply={applyStock}
           assetDates={assetDates} openShopping={openShopping}
           openItemsAt={openItemsAt} openRequest={openRequest} openDeadline={openDeadline}/>}
+        </Layer>;
+      })}
     </View>
   </SafeAreaView>;
 }
+
+// A fedett lista megőrzi a görgetést, szűrőket és űrlapokat. Csak visszatéréskor frissítjük.
+const Layer = React.memo(function Layer({visible,children}:React.PropsWithChildren<{visible:boolean}>) {
+  return <View style={visible?s.flex:[StyleSheet.absoluteFill,{opacity:0}]}
+    pointerEvents={visible?'auto':'none'} accessibilityElementsHidden={!visible}
+    importantForAccessibility={visible?'auto':'no-hide-descendants'}>{children}</View>;
+}, (prev,next)=>!prev.visible && !next.visible);
 
 const styles = StyleSheet.create({
   tile:{borderRadius:16,backgroundColor:c.surface,borderWidth:1,borderColor:c.line,padding:12},

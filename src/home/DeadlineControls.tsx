@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { plain } from './types';
 import {
   KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet,
   Switch, Text, TextInput, View,
@@ -83,7 +84,7 @@ export function Selector({label,options,selected,change,empty}:{
   const [open,setOpen]=useState(false);
   const [query,setQuery]=useState('');
   const filtered = open ? options.filter(entry=>
-    entry.title.toLocaleLowerCase('hu-HU').includes(query.toLocaleLowerCase('hu-HU').trim())
+    plain(entry.title).includes(plain(query))
   ) : [];
   function pick(key:string) {
     change(key);
