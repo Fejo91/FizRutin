@@ -1,6 +1,6 @@
 # FizRutin
 
-Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, költések és bevásárlások követésére. Expo React Native és TypeScript alapú.
+Helyben működő Android-alkalmazás a pénzügyek, határidők, leltár és beszerzések követésére. Expo React Native és TypeScript alapú. Nem kell hozzá fiók, hálózat vagy külön szerver.
 
 ## Fő funkciók
 
@@ -14,10 +14,31 @@ Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, k
 - Kézi költésrögzítés, QR/vonalkód-beolvasás és telefonos OCR-ből kimásolt nyugtaszöveg feldolgozása.
 - Teljes JSON-export és ellenőrzött, tranzakciós visszaállítás.
 
+## Otthon
+
+A **Teendők → Otthon** kártyáról nyílik. Az öt alsó fül megmaradt. A hat számláló szűrt listára visz. A hamarosan lejáró csoport a mai naptól a 90. napig tart. Az elfogyott tételek nem szerepelnek még egyszer a pozitív, de minimumon vagy alatta lévő készletek között.
+
+- **Okmányok és határidők** – megnevezés és dátum elég az induláshoz. A részleteknél kategória, kapcsolt tétel, hely, megjegyzés és becslés adható meg. A naptári kártya a megfelelő adatlapot nyitja. A Megújítva megőrzi a korábbi érvényességet. A tényleges költség külön kérésre kerül a költések közé. A javítás ugyanazt a könyvelést módosítja. A határidő végleges törlése a már könyvelt kiadást önálló költésként hagyja meg.
+- **Otthoni leltár** – fogyóeszközök és tartós tárgyak. A garancia és karbantartás határideje mindkét nézetben ugyanaz a rekord. A tárgy archiválásakor a hozzá tartozó aktív garancia és karbantartás szünetel. Visszaállításkor csak a tárggyal együtt archivált határidő éled fel.
+- **Beszerzések** – minimum elérésekor a rendszer a célkészletből levonja az aktuális és a már úton lévő mennyiséget. A hiányt szükség esetén kiszerelésre kerekíti. Az automatikus listázás külön kapcsolható. Kézzel leltár nélkül is létrehozható igény. Az egységár becslés, nem pénzmozgás. A rendelés nem növeli a készletet, a részleges vagy teljes átvétel igen.
+- **Bevásárlólista** – a kapcsolt sor kipipálása átvétel. Az ár az adott vásárlás teljes ára. A csoporthoz kapcsolt nyugtát a listás árak helyett számítjuk. Téves átvételnél a teljesített sorra koppints. A visszavonás nem eredményezhet negatív készletet. A törlés csak az előzményt és a hozzá tartozó listás árat törli, a készletet és a külön felvett nyugtát nem.
+- **Tárolási helyek** – egymásba ágyazott, kereshető helyek. Átnevezéskor a kapcsolatok megmaradnak. Törléskor szükség esetén válassz másik helyet.
+- **Készletmozgások** – nyitás, fogyasztás, beszerzés, bevétel, korrekció, selejtezés, áthelyezés és visszavonás. A gyors ±1 utolsó művelete 9 másodpercig visszavonható. Darabos egységeknél egész számot, más egységeknél legfeljebb három tizedesjegyet használj. A tizedesvessző is működik.
+
+### Otthoni értesítések
+
+Az Otthon fejlécének harangjánál ellenőrizhető az Android-engedély, az ütemezés és az újraépítés. A határidők alapból 90, 30, 7 és 1 nappal előtte, valamint a lejárat napján 09:00-kor jeleznek. Az időpont és a napok tételenként módosíthatók. Diszkrét módban a megnevezés a teljes értesítésből kimarad. A számítás a budapesti naptárt követi. A tavaszi kimaradó órát előretoljuk, az őszi ismétlődő óránál az első előfordulást használjuk.
+
+Készlethiánynál választható az azonnali, a napi összesített és a kikapcsolt mód. A termékenkénti kapcsoló is számít. Az azonnali jelzés alapból hiányciklusonként egyszer érkezik; új ciklushoz a minimum fölé kell emelni, majd újra csökkenteni a készletet. A halasztás a választott napra új jelzést kér. A készüléken tárolt nyugtázások nem részei a JSON-nak.
+
+Az Android a már ütemezett értesítéseket az app megnyitása nélkül is kezelheti. A pontos kézbesítést a rendszer engedélyei, energiahasználati és csatornabeállításai befolyásolják. Az Otthon saját óvatossági korlátja a legközelebbi 96 jelzés, a többi értesítést beszámítva legfeljebb 240 ütemezésig. Kapacitáshiánynál figyelmeztetés jelenik meg. Más időzónában vagy halasztásnál a napi összesítő gördülő 30 napos ablakkal működik. A megnyitás, előtérbe hozás, napváltás és módosítás frissíti a tervezést. Az elmúlt előjelzéseket nem pótoljuk egyszerre. Weben nincs Android-értesítés.
+
 ## Adatmegőrzés
 
 - Az adatok helyben, automatikusan mentődnek, és normál alkalmazásfrissítéskor megmaradnak.
-- Az Android-adatbázis számára 50 MB-os keret van beállítva, így sok évnyi szöveges rekordnak marad tartaléka.
+- A 10-es JSON a feladatok, költések és lista mellett tartalmazza a teljes Otthon modult, kategóriákat, előzményeket és beállításokat. Készülékfüggő értesítésazonosítót nem visz át. A fájl olvasható szöveg, tartsd védett helyen. A mérethatár 20 millió karakter.
+- **Frissítéskor** a korábbi helyi adatok beolvasódnak, az új modul üresen indul. **Visszaállításkor** a teljes, 5–9. verziós mentés jóváhagyása kiüríti az abban még nem szereplő Otthon modult is. Előbb készíts friss exportot! A korábbi részleges mentés a hiányzó részeket megőrzi, ütköző kapcsolatokkal nem alkalmazható. A 10-es teljes mentés minden adatot lecserél. Az ellenőrzés megelőzi a véglegesítést.
+- Az Android AsyncStorage adatbázisához 50 MB van beállítva. A nagy értékek legfeljebb 180 000 karakteres darabokban íródnak az inaktív rekeszbe. Az új állapot egyetlen indexcserével válik olvashatóvá. A mozgásnapló külön változáskövetést kap, de a készlettel és vásárlással közösen véglegesül. Írás közben a régi és az új adatoknak egyszerre kell elférniük. A böngésző tárhelye ettől különálló és kisebb lehet.
 - Az app kétgenerációs, gördülő eszközmentést tart fenn, és a mentési hibát láthatóan jelzi.
 - A kézi JSON-exportot rendszeresen külső helyre is el kell menteni. Az alkalmazás eltávolítása, az Android „Adatok törlése” művelete, a telefon elvesztése vagy gyári visszaállítása a helyi adatokat és a helyi gördülő mentést is eltávolíthatja.
 - A csomagazonosító (`com.sheva91.FizRutin`) és az EAS-projekt azonosítója kiadások között nem változtatható meg adatvesztés nélküli frissítéshez.
@@ -28,7 +49,10 @@ Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, k
 2. `npm start` vagy webes előnézethez `npm run web`
 3. Teljes ellenőrzés: `npm run check`
 4. Expo projektellenőrzés: `npx expo-doctor`
-5. Fizetési összefoglaló regressziós tesztek: `npm run test:notifications`
+5. Minden automatizált teszt: `npm test`. A `test:home` a szimulált értesítéseket, hibás és megszakított mentéseket, a 2000 tételes és 30 000 mozgásos terhelést, valamint az App.tsx meglévő önellenőrzéseit is futtatja.
+6. Android JavaScript és erőforrások helyi ellenőrzése: `npx expo export --platform android --output-dir .expo-android-check`. Ez nem APK és nem helyettesíti a telefonos tesztet.
+
+Telefonos próba friss mentés után: vegyél fel egy ma lejáró határidőt pár perccel későbbi jelzéssel. Zárd be a felületet, nyisd meg a jelzésből, újítsd meg és ellenőrizd a korábbi időszakot és az egyszeri kiadást. Ellenőrizd az engedély tiltását, az újraépítést és a zárolt képernyőt is. Hozz létre egy 3 db-os, 2 minimumú és 5 célkészletű terméket automatikus listázással. Két fogyasztás után egy 4 db-os sornak kell maradnia. Kipipálás után 5 db, visszavonás után 1 db várható. Próbálj részleges átvételt, újraindítást és tesztadatokkal JSON-visszaállítást is.
 
 Az állandó fizetési összefoglaló apphasználatkor (napváltáskor is), valamint az apphoz visszatéréskor frissül. Bezárt appnál az utoljára kiszámított állapot marad meg; a már ütemezett esedékességi értesítések ettől függetlenül működnek. Az értesítéshez Android-engedély és engedélyezett „Rendezetlen fizetések” csatorna szükséges. Az Android-verzió és a telefon beállításai befolyásolhatják a láthatóságot.
 
@@ -43,6 +67,10 @@ eas build --platform android --profile preview
 ## Fontos fájlok
 
 - `App.tsx` – képernyők, üzleti logika, import/export és helyi mentés
+- `src/home/HomeScreen.tsx`, `Deadline*.tsx`, `Stock*.tsx` – Otthon, listák, kártyák és szerkesztők
+- `src/home/types.ts`, `ledger.ts`, `deadlines.ts`, `stock*.ts` – közös adatok, kapcsolatok, üzleti szabályok és ellenőrzések
+- `src/home/storage.ts`, `persistLedger.ts` – helyi tranzakció és mozgásnapló
+- `src/home/alerts.ts`, `useHomeNotifications.ts` – tervezés és Android-illesztés
 - `app.json` – Expo/Android konfiguráció és stabil csomagazonosító
 - `plugins/withAsyncStorageSize.js` – nagyobb Android AsyncStorage-adatbázis konfigurációja
 - `eas.json` – APK- és production buildprofilok
