@@ -1,46 +1,104 @@
 import type { Ledger, Home } from './ledger';
+import type { PageUpdate, StorageEntry } from './storage';
 
 type Entry = [string, string];
 type Saved = {ledger: Ledger; active: boolean};
-type Reader = {getItem: (key:string)=>Promise<string|null>};
+type Reader = {
+  getItem(key:string): Promise<string|null>;
+  getItems?(keys:string[]): Promise<(string|null)[]>;
+};
 export const keys = {
   expenses: '@fizrutin/expenses', shopping: '@fizrutin/shopping-list', active: '@fizrutin/shopping-active',
   home: '@fizrutin/home', movements: '@fizrutin/movements',
+  items: '@fizrutin/stock-items', requests: '@fizrutin/stock-requests',
 };
 
-// A mozgásnapló lehet több MB is. Egy ár, határidő vagy beállítás javításánál
-// ne készítsünk róla új JSON-t, de változáskor ugyanazon tranzakcióhoz tartozik.
-export function createLedgerStorage(commit: (entries: Entry[])=>Promise<void>) {
-  let saved: Saved | undefined;
-  async function write(ledger: Ledger, active:boolean, extra?: Entry[]) {
-    const entries = extra ? [...extra] : [];
-    const previous = extra ? undefined : saved?.ledger;
-    if (previous?.expenses !== ledger.expenses) entries.push([keys.expenses, JSON.stringify(ledger.expenses)]);
-    if (previous?.shopping !== ledger.shopping) entries.push([keys.shopping, JSON.stringify(ledger.shopping)]);
-    if (extra || saved?.active !== active) entries.push([keys.active, String(active)]);
-    if (previous?.home !== ledger.home) {
-      const {movements,...stock} = ledger.home.stock;
-      entries.push([keys.home, JSON.stringify({...ledger.home,stock})]);
-      if (previous?.home.stock.movements !== movements) entries.push([keys.movements, JSON.stringify(movements)]);
+// A tömbök elején vannak az új mozgások. Hátulról számozott, fix szélességű
+// lapokkal a régi lapokat nem tolja el az új bejegyzés. A sorok immutábilisak:
+// az előző, sikeresen mentett állapothoz képest egy régi sor cseréjét is észrevesszük.
+function collect(entries: StorageEntry[], key: string, width: number, rows: unknown[], prev?: unknown[]) {
+  if (rows === prev) return;
+  const changed: PageUpdate['changed'] = [];
+  for (let offset = 0; offset < rows.length; offset += width) {
+    const end = rows.length - offset;
+    const size = Math.min(end, width);
+    if (prev && size === Math.min(prev.length - offset, width)) {
+      let i = 1;
+      while (i <= size && rows[end - i] === prev[prev.length - offset - i]) i++;
+      if (i > size) continue;
     }
-    if (entries.length) await commit(entries);
+    changed.push([offset / width, JSON.stringify(rows.slice(end - size, end))]);
+  }
+  if (changed.length || rows.length !== prev?.length) entries.push([key, {rows:rows.length, width, changed}]);
+}
+
+type Commit = (entries: StorageEntry[])=>Promise<void>;
+export function createLedgerStorage(commit: Commit, replaceDamaged?: Commit) {
+  let saved: Saved | undefined;
+  let queue = Promise.resolve();
+  async function save(ledger: Ledger, active:boolean, extra?: Entry[], damaged=false) {
+    let persist = commit;
+    if (damaged) {
+      const all = new Map(extra);
+      if (!replaceDamaged || !all.has('@fizrutin/tasks') || !all.has('@fizrutin/settings')) {
+        throw new Error('Sérült állapotból kizárólag teljes mentés állítható vissza.');
+      }
+      persist = replaceDamaged;
+    }
+    const entries: StorageEntry[] = extra ? [...extra] : [];
+    // Importnál mindent együtt rögzítünk, az előző referenciáktól függetlenül.
+    const previous = extra ? undefined : saved?.ledger;
+    const before = previous?.home.stock;
+    const {items, requests, movements, locations, categories} = ledger.home.stock;
+    collect(entries, keys.items, 16, items, before?.items);
+    collect(entries, keys.requests, 32, requests, before?.requests);
+    collect(entries, keys.movements, 100, movements, before?.movements);
+    collect(entries, keys.expenses, 64, ledger.expenses, previous?.expenses);
+    collect(entries, keys.shopping, 64, ledger.shopping, previous?.shopping);
+    if (extra || saved?.active !== active) entries.push([keys.active, String(active)]);
+    if (!previous || previous.home.documents !== ledger.home.documents || previous.home.alerts !== ledger.home.alerts ||
+        before?.locations !== locations || before?.categories !== categories) {
+      entries.push([keys.home, JSON.stringify({...ledger.home, stock:{locations,categories}, layout:1})]);
+    }
+    if (entries.length) await persist(entries);
     saved = {ledger,active};
   }
-  return {write, reset: () => {saved=undefined;}};
+  function write(ledger: Ledger, active:boolean, extra?: Entry[], damaged=false) {
+    const next = queue.then(()=>save(ledger,active,extra,damaged));
+    queue = next.catch(()=>undefined);
+    return next;
+  }
+  return {
+    write,
+    reset: () => {saved=undefined;},
+    hydrate: (ledger: Ledger, active:boolean) => {saved={ledger,active};},
+  };
 }
 
 export async function readLedgerStorage(storage: Reader) {
-  const [rawExpenses, rawShopping, active, rawHome, log] = await Promise.all([
-    storage.getItem(keys.expenses), storage.getItem(keys.shopping), storage.getItem(keys.active),
-    storage.getItem(keys.home), storage.getItem(keys.movements),
-  ]);
+  const names = [keys.expenses, keys.shopping, keys.active, keys.home, keys.movements, keys.items, keys.requests];
+  const [rawExpenses, rawShopping, active, rawHome, log, items, requests] = storage.getItems
+    ? await storage.getItems(names) : await Promise.all(names.map(k=>storage.getItem(k)));
+  const incomplete = () => new Error('Hiányos vagy ismeretlen formátumú helyi leltár.');
   if (active !== null && active !== 'true' && active !== 'false') throw new Error('Sérült listabeállítás.');
-  if (rawHome === null && log !== null) throw new Error('Hiányos a helyi leltár.');
   let home: Home | undefined;
+  let paged = false;
   if (rawHome !== null) {
-    const parsed: Home = JSON.parse(rawHome);
-    home = log === null ? parsed : {...parsed, stock: {...parsed.stock, movements: JSON.parse(log)}};
-    if (!home?.stock?.movements) throw new Error('Hiányos a helyi leltár.');
+    const parsed: Home & {layout?: number} = JSON.parse(rawHome);
+    if (!parsed?.stock) throw incomplete();
+    if (parsed.layout === 1) {
+      if (items === null || requests === null || log === null ||
+          rawShopping === null || rawExpenses === null || active === null) throw incomplete();
+      home = {documents:parsed.documents, alerts:parsed.alerts, stock:{...parsed.stock,
+        items:JSON.parse(items), requests:JSON.parse(requests), movements:JSON.parse(log)}};
+      paged = true;
+    } else {
+      // v10: a napló az Otthonban vagy külön kulcsban is lehetett.
+      if (parsed.layout !== undefined) throw incomplete();
+      home = log === null ? parsed : {...parsed, stock: {...parsed.stock, movements:JSON.parse(log)}};
+    }
+    if (!Array.isArray(home.stock.movements) || !Array.isArray(home.stock.items) || !Array.isArray(home.stock.requests)) throw incomplete();
   }
-  return {rawExpenses,rawShopping,active,home};
+  if (!paged && (items !== null || requests !== null || (!home && log !== null))) throw incomplete();
+  return {rawExpenses,rawShopping,active,home,paged};
 }
