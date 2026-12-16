@@ -10,6 +10,7 @@ Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, k
 - Szerkeszthető, visszavonható és törölhető teljesítések; megjegyzések a kész kártyákon is láthatók.
 - Havi naptár, költéslista és többéves statisztikák.
 - Bevásárlólista opcionális árakkal, közös vásárlási gyűjtővel és folyamatos Android-értesítéssel.
+- Halk Android-összefoglaló az aktív, rendezetlen fizetésekről, darabszámmal és ismert összeggel. Rendezés, visszavonás, törlés vagy import után frissül; üres listánál eltűnik. A Beállítások → Értesítések alatt kapcsolható, megérintve a Teendők nyílik meg.
 - Kézi költésrögzítés, QR/vonalkód-beolvasás és telefonos OCR-ből kimásolt nyugtaszöveg feldolgozása.
 - Teljes JSON-export és ellenőrzött, tranzakciós visszaállítás.
 
@@ -27,6 +28,9 @@ Offline-first Android alkalmazás fizetési kötelezettségek, emlékeztetők, k
 2. `npm start` vagy webes előnézethez `npm run web`
 3. Teljes ellenőrzés: `npm run check`
 4. Expo projektellenőrzés: `npx expo-doctor`
+5. Fizetési összefoglaló regressziós tesztek: `npm run test:notifications`
+
+Az állandó fizetési összefoglaló apphasználatkor (napváltáskor is), valamint az apphoz visszatéréskor frissül. Bezárt appnál az utoljára kiszámított állapot marad meg; a már ütemezett esedékességi értesítések ettől függetlenül működnek. Az értesítéshez Android-engedély és engedélyezett „Rendezetlen fizetések” csatorna szükséges. Az Android-verzió és a telefon beállításai befolyásolhatják a láthatóságot.
 
 ## Android APK
 

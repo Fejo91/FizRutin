@@ -7,6 +7,12 @@ import * as Sharing from 'expo-sharing';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  buildPaymentSummary,
+  createPaymentSummarySync,
+  PAYMENT_SUMMARY_CHANNEL,
+  PAYMENT_SUMMARY_ID,
+} from './src/notifications/paymentSummary';
 import { NavigationContainer, DefaultTheme, createNavigationContainerRef, useFocusEffect } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -85,6 +91,7 @@ type AppSettings = {
   showBackgroundSectionExpanded?: boolean;
   statisticsBasis?: StatisticsBasis;
   shoppingActive?: boolean;
+  paymentSummaryEnabled?: boolean;
 };
 
 type ParsedBackupPayload = {
@@ -163,7 +170,9 @@ Notifications.setNotificationHandler({
   handleNotification: async (notification) => ({
     shouldShowBanner: true,
     shouldShowList: true,
-    shouldPlaySound: notification.request.content.data?.kind !== 'shopping-list',
+    shouldPlaySound: !['shopping-list', 'payment-summary'].includes(
+      String(notification.request.content.data?.kind)
+    ),
     shouldSetBadge: false,
   }),
 });
@@ -255,6 +264,52 @@ function queueShoppingNotificationSync(items: ShoppingItem[], active: boolean) {
       : undefined);
   return shoppingNotificationSyncQueue;
 }
+
+async function ensurePaymentSummaryChannel() {
+  await Notifications.setNotificationChannelAsync(PAYMENT_SUMMARY_CHANNEL, {
+    name: 'Rendezetlen fizetések',
+    description: 'Az aktív, rendezetlen fizetések halk összefoglalója.',
+    importance: Notifications.AndroidImportance.LOW,
+    sound: null,
+    enableVibrate: false,
+    vibrationPattern: null,
+    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
+  });
+}
+
+const queuePaymentSummarySync = createPaymentSummarySync({
+  availability: async () => {
+    await ensurePaymentSummaryChannel();
+    const permission = await Notifications.getPermissionsAsync();
+    if (!permission.granted) return 'permissionDenied';
+    const channel = await Notifications.getNotificationChannelAsync(PAYMENT_SUMMARY_CHANNEL);
+    return channel?.importance === Notifications.AndroidImportance.NONE ? 'channelDisabled' : 'ready';
+  },
+  presented: async () => {
+    const presented = await Notifications.getPresentedNotificationsAsync();
+    return presented.find(({ request }) => request.identifier === PAYMENT_SUMMARY_ID)?.request.content;
+  },
+  show: async (summary) => {
+    // Az állandó azonosító a meglévő értesítést frissíti, nem új kártyát ad hozzá.
+    await Notifications.scheduleNotificationAsync({
+      identifier: PAYMENT_SUMMARY_ID,
+      content: {
+        title: summary.title,
+        body: summary.body,
+        data: { targetTab: 'Teendők', kind: 'payment-summary' },
+        sticky: true,
+        autoDismiss: false,
+        sound: false,
+        priority: Notifications.AndroidNotificationPriority.LOW,
+      },
+      trigger: { channelId: PAYMENT_SUMMARY_CHANNEL },
+    });
+  },
+  dismiss: async () => {
+    await Notifications.cancelScheduledNotificationAsync(PAYMENT_SUMMARY_ID);
+    await Notifications.dismissNotificationAsync(PAYMENT_SUMMARY_ID);
+  },
+});
 
 function isImportStorageJournal(value: unknown): value is ImportStorageJournal {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -412,6 +467,10 @@ function App() {
   shoppingActiveRef.current = shoppingActive;
   const [shoppingNotificationAvailability, setShoppingNotificationAvailability] =
     useState<ShoppingNotificationAvailability>('unknown');
+  const [paymentSummaryEnabled, setPaymentSummaryEnabled] = useState(true);
+  const [paymentSummaryAvailability, setPaymentSummaryAvailability] =
+    useState<ShoppingNotificationAvailability>('unknown');
+  const [paymentSummaryRefresh, setPaymentSummaryRefresh] = useState(0);
   const [shoppingTitle, setShoppingTitle] = useState('');
   const [shoppingQuantity, setShoppingQuantity] = useState('');
   const [shoppingNote, setShoppingNote] = useState('');
@@ -451,7 +510,7 @@ function App() {
   const [allocationMode, setAllocationMode] = useState<Task['allocationMode']>('dueDateOnly');
   const scrollViewTeendokRef = useRef<ScrollView>(null);
   const scrollViewCalendarRef = useRef<ScrollView>(null);
-  const pendingNotificationNavigationRef = useRef(false);
+  const pendingNotificationNavigationRef = useRef<'Lista' | 'Teendők' | null>(null);
   const taskNotificationMigrationStartedRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [lastSnapshot, setLastSnapshot] = useState<Task[] | null>(null);
@@ -582,6 +641,10 @@ function App() {
         if (parsed.visibilityModeAfterPaid) {
           setVisibilityModeAfterPaid(parsed.visibilityModeAfterPaid);
         }
+        if (parsed.paymentSummaryEnabled !== undefined && typeof parsed.paymentSummaryEnabled !== 'boolean') {
+          throw new Error('A fizetési értesítés beállítása érvénytelen.');
+        }
+        setPaymentSummaryEnabled(parsed.paymentSummaryEnabled ?? true);
         // Az előzmények minden appindításkor összecsukva indulnak. A korábbi
         // mentésekben eltárolt nyitott állapot nem teheti vissza a rendezett
         // kártyákat a Teendők fő nézetébe.
@@ -798,25 +861,25 @@ function App() {
 
   useEffect(() => {
     if (Platform.OS === 'web') return;
-    const openShoppingList = () => {
+    const openNotificationTarget = (target: 'Lista' | 'Teendők') => {
       if (navigationRef.isReady()) {
-        pendingNotificationNavigationRef.current = false;
-        navigationRef.navigate('Lista' as never);
+        pendingNotificationNavigationRef.current = null;
+        navigationRef.navigate(target as never);
       } else {
-        pendingNotificationNavigationRef.current = true;
+        pendingNotificationNavigationRef.current = target;
       }
     };
-    const initialResponse = Notifications.getLastNotificationResponse();
-    if (initialResponse?.notification.request.content.data?.targetTab === 'Lista') {
-      openShoppingList();
+    const handleResponse = (response: Notifications.NotificationResponse | null) => {
+      const data = response?.notification.request.content.data;
+      const target = data?.targetTab === 'Lista' ? 'Lista'
+        : data?.targetTab === 'Teendők' || typeof data?.taskId === 'string' ? 'Teendők' : null;
+      if (!target) return;
+      openNotificationTarget(target);
       Notifications.clearLastNotificationResponse();
-    }
-    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      if (response.notification.request.content.data?.targetTab === 'Lista') {
-        openShoppingList();
-        Notifications.clearLastNotificationResponse();
-      }
-    });
+    };
+    const initialResponse = Notifications.getLastNotificationResponse();
+    handleResponse(initialResponse);
+    const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
     return () => subscription.remove();
   }, []);
 
@@ -827,6 +890,7 @@ function App() {
         showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
+        paymentSummaryEnabled,
       };
       void queueAppStorageWrite(() => AsyncStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)))
         .then(() => markStorageWriteSucceeded('beállítások'))
@@ -837,6 +901,7 @@ function App() {
     statisticsBasis,
     shoppingActive,
     loading,
+    paymentSummaryEnabled,
     markStorageWriteSucceeded,
     reportStorageWriteError,
   ]);
@@ -876,6 +941,7 @@ function App() {
         showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
+        paymentSummaryEnabled,
       });
       void writeAutomaticDeviceBackup(payload)
         .then((uri) => {
@@ -899,6 +965,7 @@ function App() {
     storageLoadErrors.length,
     tasks,
     visibilityModeAfterPaid,
+    paymentSummaryEnabled,
   ]);
 
   useEffect(() => {
@@ -1897,6 +1964,60 @@ function App() {
     [teendokEntries]
   );
 
+  const paymentSummary = useMemo(
+    () => buildPaymentSummary(activeTeendokEntries, formatAmount),
+    [activeTeendokEntries]
+  );
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || loading ||
+        !storageLoadSucceededRef.current.tasks || !storageLoadSucceededRef.current.settings) return;
+    let cancelled = false;
+    void queuePaymentSummarySync(paymentSummary, paymentSummaryEnabled)
+      .then((availability) => {
+        if (!cancelled && availability) setPaymentSummaryAvailability(availability);
+      })
+      .catch((err) => {
+        console.warn('Fizetési összefoglaló értesítési hiba', err);
+        if (!cancelled) setPaymentSummaryAvailability('unknown');
+      });
+    return () => { cancelled = true; };
+  }, [paymentSummary, paymentSummaryEnabled, paymentSummaryRefresh, shoppingNotificationAvailability, loading]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const refresh = () => {
+      setToday(getBudapestToday());
+      setPaymentSummaryRefresh((current) => current + 1);
+    };
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refresh();
+    });
+    const received = Notifications.addNotificationReceivedListener((notification) => {
+      if (notification.request.content.data?.taskId) refresh();
+    });
+    return () => { appState.remove(); received.remove(); };
+  }, []);
+
+  const requestPaymentSummaryAccess = useCallback(async () => {
+    if (Platform.OS !== 'android') return;
+    try {
+      await ensurePaymentSummaryChannel();
+      const permission = await Notifications.getPermissionsAsync();
+      if (!permission.granted) {
+        if (permission.canAskAgain) await Notifications.requestPermissionsAsync();
+        else await Linking.openSettings();
+      } else {
+        const channel = await Notifications.getNotificationChannelAsync(PAYMENT_SUMMARY_CHANNEL);
+        if (channel?.importance === Notifications.AndroidImportance.NONE) await Linking.openSettings();
+      }
+    } catch (err) {
+      console.warn('Fizetési értesítési engedélykérés hiba', err);
+    } finally {
+      setPaymentSummaryRefresh((current) => current + 1);
+    }
+  }, []);
+
   const backgroundTeendokEntries = useMemo(
     () => teendokEntries.filter((entry) => ['background', 'settled'].includes(entry.activityStatus)),
     [teendokEntries]
@@ -2317,6 +2438,8 @@ function App() {
           ? settings.statisticsBasis
           : 'dueDate',
       shoppingActive: typeof settings?.shoppingActive === 'boolean' ? settings.shoppingActive : true,
+      paymentSummaryEnabled: typeof settings?.paymentSummaryEnabled === 'boolean'
+        ? settings.paymentSummaryEnabled : true,
     };
   }, []);
 
@@ -2356,6 +2479,7 @@ function App() {
     setShowBackgroundSectionExpanded(false);
     setStatisticsBasis(settings.statisticsBasis === 'coveragePeriod' ? 'coveragePeriod' : 'dueDate');
     setShoppingActive(nextShoppingActive);
+    setPaymentSummaryEnabled(settings.paymentSummaryEnabled ?? true);
     setExpenses(nextExpenses);
     setShoppingItems(nextShoppingList);
     setShoppingSelectionMode(false);
@@ -2639,6 +2763,7 @@ function App() {
         showBackgroundSectionExpanded: false,
         statisticsBasis,
         shoppingActive,
+        paymentSummaryEnabled,
       });
       const serializedPayload = JSON.stringify(payload, null, 2);
 
@@ -2668,7 +2793,7 @@ function App() {
       console.warn('Export hiba', err);
       Alert.alert('Hiba', 'Nem sikerült az exportálás.');
     }
-  }, [tasks, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive]);
+  }, [tasks, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive, paymentSummaryEnabled]);
 
   const importAppData = useCallback(async () => {
     try {
@@ -3374,8 +3499,9 @@ function App() {
       theme={navTheme}
       onReady={() => {
         if (pendingNotificationNavigationRef.current) {
-          pendingNotificationNavigationRef.current = false;
-          navigationRef.navigate('Lista' as never);
+          const target = pendingNotificationNavigationRef.current;
+          pendingNotificationNavigationRef.current = null;
+          navigationRef.navigate(target as never);
         }
       }}
     >
@@ -5446,9 +5572,64 @@ function App() {
                     </View>
                     <View style={styles.settingsCardCopy}>
                       <Text style={styles.cardTitle}>Értesítések</Text>
-                      <Text style={styles.cardMeta}>Állandó bevásárlólista-jelzés Androidon.</Text>
+                      <Text style={styles.cardMeta}>Fizetések és bevásárlólista jelzése Androidon.</Text>
                     </View>
                   </View>
+                  {Platform.OS === 'android' ? (
+                    <>
+                      <View style={styles.settingsToggleRow}>
+                        <View style={styles.settingsToggleCopy}>
+                          <Text style={styles.settingsRowTitle}>Rendezetlen fizetések összefoglalója</Text>
+                          <Text style={styles.settingsRowMeta}>
+                            Halk értesítés a főoldali aktív fizetések számával és összegével. Rendezéskor frissül, üres listánál eltűnik.
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          accessibilityRole="switch"
+                          accessibilityLabel="Rendezetlen fizetések értesítése"
+                          accessibilityState={{ checked: paymentSummaryEnabled }}
+                          style={[styles.notificationToggle, paymentSummaryEnabled && styles.notificationToggleActive]}
+                          onPress={() => {
+                            const enabled = !paymentSummaryEnabled;
+                            setPaymentSummaryEnabled(enabled);
+                            if (enabled) void requestPaymentSummaryAccess();
+                          }}
+                        >
+                          <Text style={paymentSummaryEnabled ? styles.notificationToggleTextActive : styles.notificationToggleText}>
+                            {paymentSummaryEnabled ? 'Bekapcsolva' : 'Kikapcsolva'}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                      <Text style={styles.helper}>
+                        Az értesítés megérintésével a Teendők nyílik meg. Az összefoglaló apphasználatkor és visszatéréskor frissül; bezárt appnál az utolsó állapot látható. Az időzített esedékességi értesítések továbbra is működnek.
+                      </Text>
+                      {paymentSummaryEnabled && paymentSummaryAvailability !== 'ready' ? (
+                        <>
+                          <View style={styles.notificationWarning}>
+                            <MaterialCommunityIcons name="alert-outline" size={18} color={colors.warning} />
+                            <Text style={styles.notificationWarningText}>
+                              {paymentSummaryAvailability === 'permissionDenied'
+                                ? 'A fizetések jelzéséhez engedélyezd az Android-értesítéseket.'
+                                : paymentSummaryAvailability === 'channelDisabled'
+                                  ? 'A „Rendezetlen fizetések” csatorna ki van kapcsolva az Android beállításaiban.'
+                                  : 'Az értesítések állapota még nem ellenőrizhető. Az engedélyezés gombbal újrapróbálhatod.'}
+                            </Text>
+                          </View>
+                          <TouchableOpacity
+                            accessibilityRole="button"
+                            style={[styles.chip, styles.notificationSettingsButton]}
+                            onPress={() => void requestPaymentSummaryAccess()}
+                          >
+                            <Text style={styles.chipText}>
+                              {paymentSummaryAvailability === 'channelDisabled' ? 'Rendszerbeállítások megnyitása' : 'Értesítések engedélyezése / ellenőrzése'}
+                            </Text>
+                          </TouchableOpacity>
+                        </>
+                      ) : null}
+                    </>
+                  ) : (
+                    <Text style={styles.helper}>A fizetések állandó összefoglaló értesítése az Android-alkalmazásban érhető el.</Text>
+                  )}
                   <View style={styles.settingsToggleRow}>
                     <View style={styles.settingsToggleCopy}>
                       <Text style={styles.settingsRowTitle}>Bevásárlólista értesítés</Text>

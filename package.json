@@ -8,6 +8,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
+    "test:notifications": "node scripts/test-payment-summary.cjs",
     "check": "npm run typecheck && expo export --platform web --output-dir .expo-export-check"
   },
   "dependencies": {
