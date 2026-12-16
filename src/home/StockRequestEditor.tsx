@@ -108,7 +108,7 @@ export function RequestActionEditor({ action, request, today, listedAmount, appl
       <Field label={'Most átvett mennyiség (' + request.unit + ')'} value={quantity} set={v => {
         setQuantity(v);
         // A bevásárlólistán megadott teljes ár részátvételnél nem használható.
-        if (listedAmount !== undefined && cost === inputNumber(listedAmount)) setCost('');
+        if (v !== quantity) setCost('');
       }} keyboardType="decimal-pad" />
       <Text style={s.meta}>Ha kevesebbet vettél át, a fennmaradó mennyiség nyitva marad.</Text>
       <Field label="Most fizetett teljes összeg (Ft)" value={cost} set={setCost} keyboardType="number-pad" placeholder="Opcionális" />

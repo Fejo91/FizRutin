@@ -1,3 +1,4 @@
+import { resolveReceipts, validateReceipts, type ReceiptChoice } from './receipts';
 import type { AssetDates, Expense, ShoppingItem } from './types';
 import { emptyDeadlines, setAssetArchived, setAssetDates, validateDeadlines, DeadlineState, DeadlineBook } from './deadlines';
 import { emptyStock, StockData, StockState, validateStock } from './stock';
@@ -17,6 +18,7 @@ export function validateHome(input: unknown, shopping: ShoppingItem[], expenses:
     throw new Error('Az Otthon adatai vagy az értesítési beállítások hiányosak.');
   }
   const stock = validateStock(raw.stock, shopping);
+  validateReceipts(expenses, shopping, stock);
   const documents = checkedDocuments(raw.documents, expenses, stock);
   return {stock, documents, alerts: {mode: alerts.mode, time: alerts.time}};
 }
@@ -45,9 +47,10 @@ export function changeDeadline(current: Ledger, change: (data: DeadlineBook) => 
 
 // Egyetlen React állapot és tartós tranzakció. A bizonylat önálló költés marad,
 // ha a vásárlási csoport utolsó sorát visszavonták vagy törölték.
-export function changeStock(current: Ledger, change: (data: StockData) => StockData, dates?: AssetDates): Ledger {
+export function changeStock(current: Ledger, change: (data: StockData) => StockData, dates?: AssetDates, choose?: (c: ReceiptChoice) => void): Ledger {
   const {home} = current;
-  const {stock, shopping} = change({stock: home.stock, shopping: current.shopping});
+  const result = change({stock: home.stock, shopping: current.shopping});
+  const {stock, shopping} = result;
   let documents = home.documents;
   if (dates) {
     const item = stock.items.find(i => i.id === dates.itemId);
@@ -55,22 +58,16 @@ export function changeStock(current: Ledger, change: (data: StockData) => StockD
     documents = setAssetDates(documents, dates, item.title);
   }
   if (stock.items !== home.stock.items && documents.deadlines.length) {
-    const old = new Map(home.stock.items.map(i => [i.id,i.archived]));
-    for (const item of stock.items) {
-      if (old.has(item.id) && old.get(item.id) !== item.archived) {
-        documents = setAssetArchived(documents, item.id, item.archived);
-      }
+    let oldById: Map<string,boolean> | undefined;
+    for (let i = 0; i < stock.items.length; i++) {
+      const item = stock.items[i];
+      if (item === home.stock.items[i] || item.kind !== 'durable') continue;
+      if (home.stock.items[i]?.id !== item.id) oldById ??= new Map(home.stock.items.map(it=>[it.id,it.archived]));
+      const previous = oldById ? oldById.get(item.id) : home.stock.items[i].archived;
+      if (previous !== undefined && previous !== item.archived) documents = setAssetArchived(documents, item.id, item.archived);
     }
   }
-  let expenses = current.expenses;
-  if (shopping !== current.shopping && expenses.some(e => e.shoppingPurchaseGroupId)) {
-    const groups = new Map(shopping.filter(i => i.completed && i.purchaseGroupId).map(i => [i.purchaseGroupId, i.purchasedOn]));
-    expenses = expenses.map(e => {
-      if (!e.shoppingPurchaseGroupId) return e;
-      const date = groups.get(e.shoppingPurchaseGroupId);
-      return date ? {...e, purchasedAt: date} : {...e, shoppingPurchaseGroupId: undefined};
-    });
-  }
-  if (documents !== home.documents) checkedDocuments(documents, expenses, stock);
-  return {shopping, expenses, home: stock === home.stock && documents === home.documents ? home : {...home, stock, documents}};
+  if (documents !== home.documents) checkedDocuments(documents, current.expenses, stock);
+  const next = {shopping, expenses:current.expenses, home: stock === home.stock && documents === home.documents ? home : {...home, stock, documents}};
+  return resolveReceipts(current, result, next, choose);
 }

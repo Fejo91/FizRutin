@@ -1,3 +1,6 @@
+export const plain = (s?: string) =>
+  (s || '').toLocaleLowerCase('hu-HU').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+
 export type Expense = {
   id: string;
   merchant: string;
@@ -8,6 +11,8 @@ export type Expense = {
   source: 'manual' | 'qr' | 'ocr';
   receiptCode?: string;
   shoppingPurchaseGroupId?: string;
+  // Csak kifejezett visszavonásból származhat, a nyugta maga megmarad.
+  pendingReceipt?: { group: string; rows: { id: string; request?: string; quantity?: number; amount?: number }[] };
   renewalId?: string;
 };
 

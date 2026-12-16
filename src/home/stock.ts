@@ -123,6 +123,9 @@ export function saveItem(data: StockData, input: Partial<InventoryItem> & { titl
     cycle: previous?.cycle, dismissedCycle: previous?.dismissedCycle,
   };
   item.unit = item.unit.trim();
+  for (const key of ['purchaseDate', 'lastPurchaseDate', 'manualPurchaseDate'] as const) {
+    if (item[key] && item[key] !== previous?.[key]) assertPurchaseDay(item[key]);
+  }
   if (item.lastPurchaseDate !== previous?.lastPurchaseDate || item.lastUnitPrice !== previous?.lastUnitPrice) {
     item.manualPurchaseDate = item.lastPurchaseDate;
     item.manualUnitPrice = item.lastUnitPrice;
@@ -321,13 +324,18 @@ export function resizeShopping(data: StockData, shoppingId: string, quantity: nu
   return saveRequest(data, { ...req, quantity: roundStock(req.received + quantity) });
 }
 
+export function assertPurchaseDay(date: string) {
+  requireStock(validDay(date), 'Érvénytelen vásárlási dátum.');
+  requireStock(date <= dayKey(), 'A tényleges vásárlás vagy átvétel dátuma nem lehet jövőbeli.');
+}
+
 function accept(data: StockData, req: Procurement, quantity: number, amount: number | undefined,
   purchasedOn: string, purchaseGroupId: string, completedAt: string, batch?: StockMovement[],
 ): StockData {
   requireStock(isOpen(req) && effectiveStatus(req) !== 'Elhalasztva', 'A beszerzés lezárt vagy elhalasztott.');
   checkQuantity(quantity, req.unit, true);
   requireStock(quantity <= remaining(req), 'Nem vehetsz át többet a hátralévő mennyiségnél.');
-  requireStock(validDay(purchasedOn), 'Érvénytelen vásárlási dátum.');
+  assertPurchaseDay(purchasedOn);
   if (amount !== undefined) {
     requireStock(Number.isSafeInteger(amount) && amount >= 1, 'A tényleges költség legalább 1 egész forint legyen vagy maradjon üresen.');
     checkPrice(roundStock(amount / quantity));
@@ -374,7 +382,7 @@ export function receive(data: StockData, requestId: string, quantity: number, am
 }
 
 export function completeShopping(data: StockData, ids: string[], purchasedOn: string, purchaseGroupId = id()): StockData {
-  requireStock(validDay(purchasedOn), 'Érvénytelen vásárlási dátum.');
+  assertPurchaseDay(purchasedOn);
   const selected = new Set(ids);
   const completedAt = new Date().toISOString();
   const affected = new Set<string>();
@@ -413,6 +421,7 @@ export function syncShoppingDetails(data: StockData, revertedItemId?: string): S
       const unitPrice = row.amount === undefined ? undefined : roundStock(row.amount / m.change);
       checkPrice(unitPrice);
       if (m.unitPrice !== unitPrice || m.purchaseDate !== row.purchasedOn) {
+        if (row.purchasedOn !== m.purchaseDate) assertPurchaseDay(row.purchasedOn!);
         changed.add(m.itemId);
         m = { ...m, unitPrice, purchaseDate: row.purchasedOn };
       }
@@ -435,6 +444,11 @@ export function syncShoppingDetails(data: StockData, revertedItemId?: string): S
 export function undoShopping(data: StockData, shoppingId: string): StockData {
   const row = data.shopping.find(it => it.id === shoppingId);
   if (!row?.completed) return data;
+  return {...undoLine(data, row), undonePurchase: row};
+}
+
+function undoLine(data: StockData, row: ShoppingItem): StockData {
+  const shoppingId = row.id;
   if (!row.procurementId) return {
     ...data, shopping: data.shopping.map(it => it.id === row.id ? {
       ...it, completed: false, completedAt: undefined, purchaseGroupId: undefined, purchasedOn: undefined,

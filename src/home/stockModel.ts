@@ -100,7 +100,7 @@ export type StockState = {
   locations: StorageLocation[];
   categories: string[];
 };
-export type StockData = { stock: StockState; shopping: ShoppingItem[] };
+export type StockData = { stock: StockState; shopping: ShoppingItem[]; undonePurchase?: ShoppingItem };
 export function emptyStock(): StockState {
   return { items: [], movements: [], requests: [], locations: [], categories: [] };
 }
