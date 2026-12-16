@@ -7,11 +7,14 @@ import { stockCounts } from './stock';
 import type { Home, Ledger, Preferences } from './ledger';
 import { Button, colors as c, Field, s } from './StockControls';
 import DeadlineScreen from './DeadlineScreen';
+import JournalScreen from '../garage/JournalScreen';
+import { emptyGarage, serviceDues } from '../garage/model';
 import StockScreen from './StockScreen';
 import type { useHomeNotifications } from './useHomeNotifications';
 
 type Symbol = React.ComponentProps<typeof Icon>['name'];
 const pages = {
+  journal:'Napló és karbantartás',
   dashboard: 'Otthon', deadlines: 'Okmányok és határidők', items: 'Otthoni leltár', requests: 'Beszerzések',
   locations: 'Tárolási helyek', movements: 'Készletmozgások', alerts: 'Értesítések',
 };
@@ -22,6 +25,7 @@ type Props = {
   active: boolean; calendar: (date:string,id:string)=>void;
   applyStock: React.ComponentProps<typeof StockScreen>['apply'];
   applyDeadline: React.ComponentProps<typeof DeadlineScreen>['apply'];
+  applyJournal: React.ComponentProps<typeof JournalScreen>['apply'];
   notifications: ReturnType<typeof useHomeNotifications>;
   savePreferences: (p: Preferences) => void;
 };
@@ -39,6 +43,8 @@ function indicators(home: Home, today: string) {
   return { ...counts, overdue: numberOf('overdue'), soon: numberOf('soon') };
 }
 
+const blankJournal = emptyGarage();
+
 export function HomeShortcut({home,today,open}: {home:Home;today:string;open:()=>void}) {
   const {overdue,soon,out,low,needed,ordered} = useMemo(() => indicators(home,today), [home,today]);
   const summary = [overdue && (overdue+' lejárt'), soon && (soon+' közelgő'), out && (out+' elfogyott'),
@@ -47,7 +53,7 @@ export function HomeShortcut({home,today,open}: {home:Home;today:string;open:()=
     <Icon name="home-outline" size={25} color={c.mint}/>
     <View style={s.flex}>
       <Text style={s.name}>Otthon</Text>
-      <Text style={[s.note, (overdue || out) ? {color: c.warn} : null]}>{summary || 'Határidők, leltár és beszerzések'}</Text>
+      <Text style={[s.note, (overdue || out) ? {color: c.warn} : null]}>{summary || 'Napló, határidők, leltár és beszerzések'}</Text>
     </View>
     <Icon name="chevron-right" size={22} color={c.mint}/>
   </Pressable>;
@@ -89,6 +95,7 @@ function NotificationSettings({prefs,save,notifications}: {
         </>}
       </View>
       <Text style={s.note}>A határidők figyelmeztetéseit és a diszkrét módot egyenként, az okmány szerkesztésekor állíthatod be.</Text>
+      <Text style={s.note}>A Naplóban tervenként állíthatod be az előjelzést. A dátum szerinti értesítések 09:00-kor érkezhetnek. A kilométerhatárt a megadott óraállás alapján ellenőrizzük.</Text>
       <View style={[styles.tile,s.stack]}>
         <Text style={s.name}>Ütemezés ellenőrzése</Text>
         <Text style={[s.note, notifications.warning && {color:c.warn}]}>{notifications.status}</Text>
@@ -101,7 +108,7 @@ function NotificationSettings({prefs,save,notifications}: {
   </KeyboardAvoidingView>;
 }
 
-export default function HomeScreen({active,calendar,initial,ledger,today,back,openShopping,applyStock,applyDeadline,notifications,savePreferences}:Props) {
+export default function HomeScreen({active,calendar,initial,ledger,today,back,openShopping,applyStock,applyDeadline,applyJournal,notifications,savePreferences}:Props) {
   const {home,expenses,shopping} = ledger;
   const [history,setHistory] = useState<HomeRoute[]>(()=>initial.page==='dashboard' ? [initial] : [{page:'dashboard'},initial]);
   const {page} = history[history.length-1];
@@ -114,6 +121,8 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
   const goBack = () => history.length > 1 ? setHistory(stack=>stack.slice(0,-1)) : back();
   const {width,fontScale} = useWindowDimensions();
   const stats = useMemo(()=>indicators(home,today), [home,today]);
+  const journal = home.garage ?? blankJournal;
+  const reminders = useMemo(()=>serviceDues(journal,today).filter(d=>d.status==='due'||d.status==='soon'),[journal,today]);
   const activeItems = useMemo(()=>home.stock.items.filter(i=>!i.archived),[home.stock.items]);
   useEffect(()=>{
     if (!active) return;
@@ -148,6 +157,16 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
           <Text style={[s.flex,s.note,{color:c.warn}]}>{notifications.status}</Text>
           <Icon name="chevron-right" color={c.warn} size={20}/>
         </Pressable>}
+        <Pressable accessibilityRole="button" style={[styles.tile,s.row,styles.shortcut]} onPress={()=>push({page:'journal'})}>
+          <Icon name="notebook-outline" size={25} color={reminders.length?c.warn:c.mint}/>
+          <View style={s.flex}>
+            <Text style={s.name}>Napló és karbantartás</Text>
+            <Text style={s.note}>{reminders.length
+              ? reminders.length+' aktuális vagy közelgő terv'
+              : journal.entries.length ? journal.entries.length+' bejegyzés · '+journal.vehicles.length+' téma' : 'Saját témák, járművek és előzmények'}</Text>
+          </View>
+          <Icon name="chevron-right" size={22} color={c.mint}/>
+        </Pressable>
         <Text style={[s.label,{color:c.mint}]}>Áttekintés · {today}</Text>
         <View style={styles.grid}>
           {tiles.map(([label,count,icon,tint,target,filter])=>{
@@ -181,6 +200,8 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
         </Pressable>
       </ScrollView> : page==='alerts' ?
         <NotificationSettings prefs={home.alerts} save={savePreferences} notifications={notifications}/>
+        : page==='journal' ? <JournalScreen garage={journal} today={today} focusId={focusId}
+          apply={applyJournal} calendar={calendar} statuses={notifications.journalStatus}/>
         : page==='deadlines' ? <DeadlineScreen key={key} state={home.documents} today={today} filter={filter}
           statuses={notifications.deadlineStatus} calendar={calendar} focusId={focusId} expenses={expenses} items={activeItems} apply={applyDeadline}/>
         : <StockScreen key={key} page={page} filter={filter} focusId={focusId}

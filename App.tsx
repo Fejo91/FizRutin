@@ -9,6 +9,10 @@ import * as Notifications from 'expo-notifications';
 import { createStorage } from './src/home/storage';
 import { alreadyBackedUp, beforeRestoreKey, confirmExternalCopy, externalKey, fingerprintKey, needsExternalCopy, recoveryEntry } from './src/home/backupPolicy';
 import { createLedgerStorage, readLedgerStorage, keys as ledgerKeys } from './src/home/persistLedger';
+import { changeJournal } from './src/garage/accounting';
+import type { Garage } from './src/garage/model';
+import { overview as journalOverview } from './src/garage/overview';
+import { JournalLinks } from './src/garage/JournalLinks';
 import CalendarJump from './src/home/CalendarJump';
 import { plain, dayKey, type AssetDates, type ShoppingCategory, type Expense, type ShoppingItem } from './src/home/types';
 import {
@@ -342,7 +346,8 @@ function createBackupPayload(
   home: Home
 ) {
   return {
-    version: 10 as const,
+    // A naplót nem ismerő alkalmazás ne fogadhassa el csendben a bővített mentést.
+    version: home.garage ? 11 as const : 10 as const,
     home,
     exportedAt: new Date().toISOString(),
     settings,
@@ -439,16 +444,16 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
   const rawVersion = Array.isArray(parsedPayload) ? undefined : parsedPayload.version;
   if (
     rawVersion !== undefined &&
-    (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 10)
+    (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 11)
   ) {
     return rejectImport(
-      Number.isInteger(rawVersion) && rawVersion > 10
+      Number.isInteger(rawVersion) && rawVersion > 11
         ? 'A mentés az app egy újabb, még nem támogatott verziójából származik.'
         : 'A mentés verziószáma érvénytelen.'
     );
   }
 
-  const isCompleteBackupVersion = [5, 6, 7, 8, 9, 10].includes(rawVersion);
+  const isCompleteBackupVersion = [5, 6, 7, 8, 9, 10, 11].includes(rawVersion);
   if (isCompleteBackupVersion) {
     if (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings)) {
       return rejectImport(`A ${rawVersion}-os verziójú mentésből hiányoznak az érvényes beállítások.`);
@@ -464,7 +469,10 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
     return rejectImport('Az importált adat nem tartalmaz érvényes tétellistát.');
   }
 
-  if (rawVersion === 10) {
+  if (rawVersion >= 10) {
+    if ((rawVersion === 11) !== (parsedPayload.home?.garage !== undefined)) {
+      return rejectImport('A mentés verziója és a napló tartalma nem egyezik.');
+    }
     const badId = (v: any) => typeof v?.id !== 'string' || !v.id.trim() || v.id !== v.id.trim();
     if (imported.some(badId) || parsedPayload.expenses.some(badId) || parsedPayload.shoppingList.some(badId)) {
       return rejectImport('Hiányzó vagy hibás azonosító.');
@@ -478,7 +486,7 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
       return rejectImport('Egy ismétlődő tétel szülője nem található.');
     }
   } else if (parsedPayload.home !== undefined) {
-    return rejectImport('Az Otthon adatokat csak 10-es verziójú mentésből lehet beolvasni.');
+    return rejectImport('Az Otthon adatokat csak 10-es vagy 11-es verziójú mentésből lehet beolvasni.');
   }
   const taskCandidates = imported.map((item) => normalizeImportedTask(item));
   if (taskCandidates.some((item) => item === null)) {
@@ -571,13 +579,13 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
   const hasMismatchedLinkedDate = effectiveExpenses.some((expense) => {
     if (!expense.shoppingPurchaseGroupId) return false;
     const linkedGroup = effectiveGroupsById.get(expense.shoppingPurchaseGroupId);
-    return linkedGroup ? linkedGroup.purchasedOn !== expense.purchasedAt : rawVersion === 10;
+    return linkedGroup ? linkedGroup.purchasedOn !== expense.purchasedAt : rawVersion >= 10;
   });
   if (hasMismatchedLinkedDate) {
     return rejectImport('A mentésben egy kapcsolt nyugta és bevásárlási gyűjtő dátuma eltér; semmit sem importáltunk.');
   }
 
-  const sourceHome = rawVersion === 10 ? parsedPayload.home : isCompleteBackupVersion ? emptyHome() : current.home;
+  const sourceHome = rawVersion >= 10 ? parsedPayload.home : isCompleteBackupVersion ? emptyHome() : current.home;
   const home = validateHome(sourceHome, effectiveShoppingList, effectiveExpenses);
   return {
     home,
@@ -732,12 +740,25 @@ function App() {
   const [homeTarget, setHomeTarget] = useState<{route: HomeRoute; revision: number}>({route:{page:'dashboard'},revision:0});
   const homeToday = toLocalDateKey(today.getFullYear(),today.getMonth(),today.getDate());
   const homeNotifications = useHomeNotifications(home, !loading && storageLoadErrors.length===0, homeToday, tasks, notificationRules);
+  const applyJournal = useCallback((change:(g:Garage)=>Garage) => {
+    const previous = ledgerRef.current;
+    const next = changeJournal(previous, change);
+    replaceLedger(next);
+    const plans = next.home.garage?.plans;
+    if (Platform.OS==='android' && plans && plans !== previous.home.garage?.plans) {
+      const active = new Set(previous.home.garage?.plans.filter(p=>p.enabled && !p.archived).map(p=>p.id));
+      if (plans.some(p=>p.enabled && !p.archived && !active.has(p.id))) void homeNotifications.requestTaskAccess();
+    }
+    return true;
+  },[replaceLedger,homeNotifications.requestTaskAccess]);
   const openHome = useCallback((route: HomeRoute = {page:'dashboard'}) => {
     if (route.page!=='dashboard') setHomeTarget(prev => ({route, revision: prev.revision+1}));
     if (navigationRef.isReady()) navigationRef.navigate('Otthon' as never);
     else pendingNotificationNavigationRef.current = 'Otthon';
   }, []);
   const editingRow = editingShoppingItemId ? shoppingItems.find(i=>i.id===editingShoppingItemId) : undefined;
+  const journal = useMemo(()=>journalOverview(home.garage,homeToday), [home.garage,homeToday]);
+  const openJournal = useCallback((focusId?:string) => openHome({page:'journal',focusId}),[openHome]);
   const calendarDeadlines = useMemo(() => {
     const index = new Map<string,typeof home.documents.deadlines>();
     if (activeTab !== 'Naptár') return index;
@@ -2090,6 +2111,7 @@ function App() {
   }, []);
 
   const editExpense = useCallback((expense: Expense) => {
+    if (expense.journalId) return openJournal(expense.journalId);
     if (expense.renewalId) {
       const doc = home.documents.deadlines.find(d=>d.history.some(h=>h.id===expense.renewalId));
       if (doc) openHome({page:'deadlines',focusId:doc.id});
@@ -2109,7 +2131,7 @@ function App() {
     setExpenseShoppingPurchaseGroupId(linkedGroupStillExists ? expense.shoppingPurchaseGroupId : undefined);
     setExpenseError(null);
     setShowExpenseModal(true);
-  }, [home.documents, openHome, shoppingItems]);
+  }, [home.documents, openHome, openJournal, shoppingItems]);
 
   const saveExpense = useCallback(() => {
     if (expenseSaveInProgressRef.current) return;
@@ -2569,10 +2591,11 @@ function App() {
       '• Tételek: ' + backup.tasks.length,
       '• Költések: ' + (backup.expenses?.length ?? 'változatlan'),
       '• Listaelemek: ' + (backup.shoppingList?.length ?? 'változatlan'),
-      version === 10
-        ? 'Az Otthon adatait is lecseréli (' + backup.home.documents.deadlines.length + ' határidő, ' + backup.home.stock.items.length + ' leltári tétel).'
+      version >= 10
+        ? 'Az Otthon adatait is lecseréli (' + backup.home.documents.deadlines.length + ' határidő, ' + backup.home.stock.items.length + ' leltári tétel, '+(backup.home.garage?.entries.length ?? 0)+' naplóbejegyzés).'
+          + (version===10 && ledgerRef.current.home.garage ? ' A v10 mentésben még nincs Napló, így a jelenlegi naplók és tervek kikerülnek az aktív adatokból!' : '')
         : version >= 5
-          ? 'Ez régi mentés! Az összes jelenlegi Otthon-adat, határidő, leltár, beszerzés és előzmény törlődik. Előbb készíts saját exportot!'
+          ? 'Ez régi mentés! Az összes jelenlegi Otthon-adat, határidő, leltár, beszerzés, napló és előzmény törlődik. Előbb készíts saját exportot!'
           : 'Részleges régi mentés. Az Otthon adatai megmaradnak.',
     ].join('\n');
     if (Platform.OS === 'web') {
@@ -2590,7 +2613,7 @@ function App() {
       const raw = await appStorage.getItem(beforeRestoreKey);
       if (!raw || raw.length>MAX_IMPORT_TEXT_LENGTH) throw new Error();
       const saved = JSON.parse(raw);
-      if (saved?.version !== 10) throw new Error();
+      if (saved?.version !== 10 && saved?.version !== 11) throw new Error();
       await importBackupPayload(saved,{requireConfirmation:true});
     } catch { showMessage('Nem történt visszaállítás','A korábbi másolat hiányzik vagy sérült.'); }
   },[importBackupPayload]);
@@ -3292,9 +3315,9 @@ function App() {
             onPress={() => editExpense(expense)}
           >
             <MaterialCommunityIcons name="pencil-outline" size={17} color={colors.accent2} />
-            <Text style={styles.taskSecondaryActionText}>{expense.renewalId ? 'Megújítás javítása' : 'Szerkesztés'}</Text>
+            <Text style={styles.taskSecondaryActionText}>{expense.journalId ? 'Napló megnyitása' : expense.renewalId ? 'Megújítás javítása' : 'Szerkesztés'}</Text>
           </TouchableOpacity>
-          {!expense.renewalId && <TouchableOpacity
+          {!expense.renewalId && !expense.journalId && <TouchableOpacity
             accessibilityRole="button"
             accessibilityLabel={`${expense.merchant} költés törlése`}
             style={[styles.taskSecondaryAction, styles.taskDeleteAction]}
@@ -3455,6 +3478,7 @@ function App() {
                   'Fizetések és emlékeztetők egy áttekinthető helyen'
                 )}
                 <HomeShortcut home={home} today={homeToday} open={()=>openHome()}/>
+                <JournalLinks rows={journal.attention} limit={3} open={openJournal}/>
                 {externalBackupReminderDue ? (
                   <TouchableOpacity
                     accessibilityRole="button"
@@ -3626,6 +3650,9 @@ function App() {
                       0
                     );
                     const monthDeadlines = calendarDeadlines.get(monthKey) ?? [];
+                    const monthJournal = journal.months.get(monthKey) ?? [];
+                    const target = calendarTarget && monthJournal.find(row=>row.id===calendarTarget);
+                    const journalRows = target ? [target,...monthJournal.filter(r=>r!==target)] : monthJournal;
                     const monthExpenses = expensesByMonth.get(monthKey) ?? [];
                     const monthRecordedExpenseAmount = monthExpenses
                       .reduce((sum, expense) => sum + expense.amount, 0);
@@ -3717,14 +3744,16 @@ function App() {
                         </ScrollView>
 
                         <ScrollView
-                          key={calendarTarget && monthDeadlines[0]?.id===calendarTarget ? jumpRevision : 'regular'}
+                          key={calendarTarget && (target || monthDeadlines[0]?.id===calendarTarget) ? jumpRevision : 'regular'}
                           style={styles.monthScrollContent}
                           showsVerticalScrollIndicator={false}
                           nestedScrollEnabled={true}
                         >
+                        {target && <JournalLinks rows={journalRows} open={openJournal}/>}
                         {monthDeadlines.map(d=><DeadlineRow key={d.id} d={d} today={homeToday}
                           open={()=>openHome({page:'deadlines', focusId:d.id})}/>)}
-                        {monthDeadlines.length === 0 && displayedGroupedItems.length === 0 &&
+                        {!target && <JournalLinks rows={journalRows} open={openJournal}/>}
+                        {monthJournal.length === 0 && monthDeadlines.length === 0 && displayedGroupedItems.length === 0 &&
                         monthShoppingPurchaseGroups.length === 0 &&
                         monthStandaloneExpenses.length === 0 ? (
                           <Text style={styles.emptyText}>Nincs tétel</Text>
@@ -4112,9 +4141,9 @@ function App() {
                             </View>
                             <View style={styles.inlineActions}>
                               <TouchableOpacity accessibilityRole="button" onPress={() => editExpense(expense)}>
-                                <Text style={styles.editText}>Szerk.</Text>
+                                <Text style={styles.editText}>{expense.journalId ? 'Napló' : 'Szerk.'}</Text>
                               </TouchableOpacity>
-                              {!expense.renewalId && <TouchableOpacity
+                              {!expense.renewalId && !expense.journalId && <TouchableOpacity
                                 accessibilityRole="button"
                                 onPress={() => requestDeleteConfirmation(
                                   'Költés törlése',
@@ -4597,7 +4626,7 @@ function App() {
             <HomeScreen active={activeTab==='Otthon'} calendar={openCalendar} key={homeTarget.revision} initial={homeTarget.route} ledger={ledger} today={homeToday}
               back={()=>navigationRef.canGoBack()?navigationRef.goBack():navigationRef.navigate('Teendők' as never)}
               openShopping={openShopping}
-              notifications={homeNotifications} applyStock={applyStock} applyDeadline={applyDeadline}
+              notifications={homeNotifications} applyStock={applyStock} applyDeadline={applyDeadline} applyJournal={applyJournal}
               savePreferences={alerts=>{
                 const current = ledgerRef.current;
                 replaceLedger({...current, home:{...current.home, alerts}});
@@ -4777,7 +4806,7 @@ function App() {
                     </View>
                     <View style={styles.settingsCardCopy}>
                       <Text style={styles.cardTitle}>Adatok és biztonsági mentés</Text>
-                      <Text style={styles.cardMeta}>Minden tétel, költés, beállítás és listaelem egy helyen.</Text>
+                      <Text style={styles.cardMeta}>Tételek, költések, listák, határidők és naplók egy helyen.</Text>
                     </View>
                   </View>
                   <View style={styles.retentionInfoCard}>
@@ -6434,6 +6463,8 @@ function normalizeImportedExpense(raw: unknown): Expense | null {
   if (value.category !== undefined && !validCategories.includes(value.category as Expense['category'])) return null;
   if (value.source !== undefined && !['manual', 'qr', 'ocr'].includes(value.source)) return null;
   if (value.note !== undefined && typeof value.note !== 'string') return null;
+  if (value.journalId !== undefined && (typeof value.journalId !== 'string' || !value.journalId.trim() ||
+      value.renewalId!==undefined || value.shoppingPurchaseGroupId!==undefined || value.pendingReceipt!==undefined)) return null;
   if (value.renewalId !== undefined && (typeof value.renewalId !== 'string' || !value.renewalId.trim() || value.shoppingPurchaseGroupId !== undefined)) return null;
   if (value.receiptCode !== undefined && typeof value.receiptCode !== 'string') return null;
   if (
@@ -6452,6 +6483,7 @@ function normalizeImportedExpense(raw: unknown): Expense | null {
     source: value.source === 'qr' || value.source === 'ocr' ? value.source : 'manual',
     receiptCode: typeof value.receiptCode === 'string' ? value.receiptCode : undefined,
     renewalId: value.renewalId,
+    journalId: value.journalId,
     pendingReceipt: value.pendingReceipt,
     shoppingPurchaseGroupId: typeof value.shoppingPurchaseGroupId === 'string'
       ? value.shoppingPurchaseGroupId.trim()

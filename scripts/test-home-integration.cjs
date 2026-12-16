@@ -144,6 +144,70 @@ test('Két egyforma mennyiségű részlet: nyugtaválasztás, összevont átvét
   }
 });
 
+const {changeJournal}=require('../src/garage/accounting');
+const {saveVehicle,saveEntry,removeEntry,savePlan}=require('../src/garage/model');
+const {overview}=require('../src/garage/overview');
+const {calculateYearlyStatistics}=require('../src/finance/statistics');
+function journalFixture() {
+  let d=changeJournal(empty,g=>saveVehicle(g,{id:'car',name:'Opel',km:140000,asOf:'2025-03-01',archived:false}));
+  d=changeJournal(d,g=>saveVehicle(g,{id:'home',name:'Otthon',kind:'general',archived:false}));
+  const plan={id:'belt',title:'Vezérléscsere',vehicleId:'car',everyKm:60000,warnKm:5000,warnDays:7,enabled:true,archived:false};
+  d=changeJournal(d,g=>savePlan(g,plan));
+  d=changeJournal(d,g=>savePlan(g,{...plan,vehicleId:'home',id:'filter',title:'Szűrőcsere',everyKm:undefined,firstDue:'2062-02-28'}));
+  const row={vehicleId:'car',id:'last',title:'Csere',planId:'belt',km:85000,date:'2023-02-01',cost:4000,booked:true};
+  d=changeJournal(d,g=>saveEntry(g,row));
+  return changeJournal(d,g=>saveEntry(g,{...row,id:'older',date:'',km:50000,booked:false}));
+}
+test('Napló: az előzmény, a terv és egyetlen kiadás együtt jár a v11 mentésben',()=>{
+  assert.equal(payload(empty).version,10);
+  const original=journalFixture();
+  assert.equal(payload(original).version,11);
+  let d=reload(original);
+  assert.deepEqual(json(d.home),json(original.home));
+  const view=overview(d.home.garage,'2025-03-01');
+  assert.equal(view.attention.length,1);
+  assert.match(view.attention[0].detail,/145 000 km.*5 000 km hátra/);
+  assert.match(view.attention[0].detail,/2023-02-01.*85 000 km/);
+  assert.deepEqual([...view.months.keys()],['2062-02']);
+  const entry=d.home.garage.entries.find(e=>e.id==='last');
+  d=reload(changeJournal(d,g=>saveEntry(g,{...entry,date:'2023-03-02',cost:5100})));
+  assert.equal(d.expenses.length,1);
+  assert.equal(d.expenses[0].purchasedAt,'2023-03-02');
+  assert.equal(calculateYearlyStatistics([],d.expenses,[],'dueDate',new Date(2023,6,1))[0].paidTotal,5100);
+  d=reload(changeJournal(d,g=>saveEntry(g,{...entry,booked:false})));
+  assert.equal(d.expenses.length,0);
+  assert.equal(overview(d.home.garage,'2025-03-01').months.get('2023-02')[0].id,'last');
+  d=reload(changeJournal(original,g=>removeEntry(g,'last')));
+  assert.equal(d.expenses.length,0);
+  assert.match(overview(d.home.garage,'2025-03-01').attention[0].detail,/110 000 km/);
+});
+test('Napló: 25 évnél régebbi kiadás és távoli terv is megmarad, nincs üres év a kimutatásban',()=>{
+  const topic={id:'a',kind:'general',name:'Kert',archived:false};
+  let d=changeJournal(empty,g=>saveVehicle(g,topic));
+  for (const date of ['1900-01-01','1995-03-20']) {
+    d=changeJournal(d,g=>saveEntry(g,{id:'j'+date,title:'Metszés',vehicleId:'a',date,cost:1200,booked:true}));
+  }
+  d=reload(changeJournal(d,g=>savePlan(g,{id:'p',vehicleId:'a',title:'Terv',firstDue:'9999-12-31',
+    warnDays:1,warnKm:0,enabled:false,archived:false})));
+  assert.deepEqual(calculateYearlyStatistics([],d.expenses,[],'dueDate',new Date(2026,1,1))
+    .map(r=>[r.year,r.paidTotal]),[[1995,1200],[1900,1200]]);
+  assert.equal(overview(d.home.garage,'2026-03-01').months.get('9999-12')[0].id,'p');
+});
+test('Napló: hibás verziót, óraállást, kapcsolatot, eltérő vagy hiányzó kiadást elutasít',()=>{
+  const d=journalFixture();
+  for (const corrupt of [
+    b=>b.version=10,b=>delete b.home.garage,b=>b.expenses[0].amount++,b=>b.expenses.pop(),
+    b=>b.home.garage.entries.push(b.home.garage.entries[0]),b=>b.home.garage.entries[0].km=-1,
+    b=>b.home.garage.entries[0].planId='filter',b=>b.home.garage.plans[0].firstDue='2062-02-30',
+    b=>b.home.garage.entries[0].id='filter',
+  ]) {
+    const b=payload(d);
+    corrupt(b);
+    assert.throws(()=>api.parseBackup(b,settings,empty));
+  }
+  assert.deepEqual(api.parseBackup([task],settings,d).home.garage,d.home.garage);
+});
+
 test('Ékezetfüggetlen keresés és garanciaindex',()=>{
   assert.equal(plain('  ŐRÜLT ütvefúró '),'orult utvefuro');
   const docs=fresh().home.documents;
