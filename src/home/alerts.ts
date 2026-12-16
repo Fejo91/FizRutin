@@ -2,6 +2,8 @@ import type { Deadline } from './deadlines';
 import type { Home } from './ledger';
 import { stockAlerts } from './stockModel';
 import { dayKey } from './types';
+import { compareJobs, taskPrefix, taskChannel, scheduleLimit } from '../notifications/taskNotices';
+import type { taskNotices } from '../notifications/taskNotices';
 
 type Destination = { page: 'requests' | 'deadlines'; focusId?: string; filter?: string };
 export function homeNotificationTarget(data?: Record<string, unknown>): Destination | null {
@@ -57,7 +59,8 @@ export type Notice = {
   identifier: string;
   title: string;
   body: string;
-  data: {kind: 'home-stock' | 'home-deadline'; focusId?: string};
+  data: {kind: 'home-stock' | 'home-deadline'; focusId?: string; taskId?: never}
+    | {taskId: string; kind?: never; focusId?: never};
   trigger: Trigger;
 };
 export type Observed = {
@@ -70,19 +73,35 @@ export type Observed = {
 };
 export type Snapshot = {
   access: 'ready' | 'denied' | 'disabled';
+  taskAccess?: 'ready' | 'denied' | 'disabled';
+  limit?: number;
   scheduled: Observed[];
   presented: Observed[];
   receipts: StockReceipt[];
+  receiptsUnavailable?: boolean;
   budapestDevice: boolean;
 };
 export type AlertDriver = {
   snapshot: () => Promise<Snapshot>;
+  verify: () => Promise<Observed[]>;
   cancel: (identifier: string) => Promise<void>;
   dismiss: (identifier: string) => Promise<void>;
   schedule: (notice: Notice) => Promise<void>;
   persist: (receipts: StockReceipt[]) => Promise<void>;
 };
-export type AlertStatus = {status: string; warning: boolean};
+export type DeadlineAlertStatus = {next?: string; error?: string};
+export type AlertStatus = {
+  status: string;
+  warning: boolean;
+  deadlineStatus: ReadonlyMap<string,DeadlineAlertStatus>;
+};
+export function unavailableStatus(home: Home, status: string, warning: boolean): AlertStatus {
+  const deadlineStatus = new Map<string,DeadlineAlertStatus>();
+  for (const d of home.documents.deadlines) {
+    if (d.enabled && !d.archived) deadlineStatus.set(d.id,{error:status});
+  }
+  return {status, warning, deadlineStatus};
+}
 
 function deadlineNotice(d: Deadline, days: number, at: number): Notice {
   return {
@@ -111,17 +130,21 @@ function stockNotice(identifier: string, rows: StockRow[], trigger: Trigger): No
   };
 }
 function same(actual: Observed, wanted: Notice) {
+  const task = wanted.data.taskId !== undefined;
   return actual.title === wanted.title && actual.body === wanted.body &&
-    actual.data?.kind === wanted.data.kind && actual.data.focusId === wanted.data.focusId &&
-    actual.trigger === wanted.trigger && actual.channel === channelId;
+    (task ? actual.data?.taskId === wanted.data.taskId
+      : actual.data?.kind === wanted.data.kind && actual.data?.focusId === wanted.data.focusId) &&
+    actual.trigger === wanted.trigger && actual.channel === (task ? taskChannel : channelId);
 }
 
-type Candidate = {
+export type Candidate = {
   at: number;
+  priority: number;
   notice: Notice;
   acknowledge?: StockRow[];
 };
-function candidates(home: Home, now: number, snapshot: Snapshot) {
+type TaskPlan = (today: string) => ReturnType<typeof taskNotices>;
+function candidates(home: Home, now: number, snapshot: Snapshot, taskPlan?: TaskPlan) {
   const today = dayKey(new Date(now));
   const dayStart = Date.parse(today + 'T00:00:00Z');
   const expected = new Map<string, Notice>();
@@ -137,7 +160,9 @@ function candidates(home: Home, now: number, snapshot: Snapshot) {
     for (const days of d.offsets) {
       if (due - days * dayMs < dayStart) continue;
       const at = budapestTime(d.due, d.time, days);
-      if (at > now || past.has(prefix + d.id + ':' + days)) add({at, notice: deadlineNotice(d, days, at)});
+      if (at > now || past.has(prefix + d.id + ':' + days)) {
+        add({at, priority: 2 * days, notice: deadlineNotice(d, days, at)});
+      }
     }
   }
   const {mode, time} = home.alerts;
@@ -159,7 +184,9 @@ function candidates(home: Home, now: number, snapshot: Snapshot) {
       : r.deferredUntil < day ? r.deferredUntil : day, '9999-12-31');
     const allActive = rows.every(r => !r.deferredUntil || r.deferredUntil <= today);
     if (snapshot.budapestDevice && allActive) {
-      add({at: now + 1, notice: stockNotice(dailyId, rows, time)});
+      const currentTime = budapestTime(today, time);
+      const at = currentTime <= now ? budapestTime(today,time,-1) : currentTime;
+      add({at, priority: 2, notice: stockNotice(dailyId, rows, time)});
     } else {
       // Az Android napi triggerének nincs kezdőnapja, és a telefon zónáját
       // követi. Halasztás vagy utazás esetén pontos naptári napokat adunk át.
@@ -169,7 +196,7 @@ function candidates(home: Home, now: number, snapshot: Snapshot) {
         const key = new Date(from + i * dayMs).toISOString().slice(0,10);
         const at = budapestTime(key, time);
         const active = rows.filter(r => !r.deferredUntil || r.deferredUntil <= key);
-        add({at, notice: stockNotice(dailyId + ':' + key, active, at)});
+        add({at, priority: 2, notice: stockNotice(dailyId + ':' + key, active, at)});
       }
     }
   }
@@ -190,7 +217,7 @@ function candidates(home: Home, now: number, snapshot: Snapshot) {
     for (const [date, group] of groups) {
       const at = budapestTime(date, time);
       const notice = stockNotice(instantId + ':' + date, group, at);
-      if (at > now) add({at, notice, acknowledge: group});
+      if (at > now) add({at, priority: 2, notice, acknowledge: group});
       else {
         if (date === today) expected.set(notice.identifier, notice);
         if (past.has(notice.identifier)) {
@@ -202,80 +229,188 @@ function candidates(home: Home, now: number, snapshot: Snapshot) {
     if (current.length) {
       const notice = stockNotice(instantId, current, null);
       expected.set(instantId, notice);
-      if (current.some(r => !seen.has(r.cycle))) instant = notice;
+      if (!snapshot.receiptsUnavailable && current.some(r => !seen.has(r.cycle))) instant = notice;
     }
   }
-  return {queue, expected, seen, instant, current, rolling};
+  const tasks = taskPlan?.(today);
+  for (const job of tasks?.jobs ?? []) add(job);
+  return {queue, expected, seen, instant, current, rolling, tasks};
 }
 
-// Saját, konzervatív keret. A fizetési emlékeztetőket és a bevásárlólistát
-// soha nem töröljük. Az időrendben közelebbi jelzések élveznek elsőbbséget.
-export const homeLimit = 96;
+// A régi verzió véletlenszerű Expo-azonosítót tárolt. A változatlan
+// fizetés a tartalma, a csatornája és az időpontja alapján megtartható.
+function legacyKey(notice: Pick<Observed, 'data' | 'trigger'>) {
+  return typeof notice.data?.taskId === 'string' && typeof notice.trigger === 'number'
+    ? notice.data.taskId + ':' + notice.trigger : undefined;
+}
+
+const clockFormat = new Intl.DateTimeFormat('hu-HU', {
+  timeZone: 'Europe/Budapest', hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
+});
+
 export async function syncAlerts(
-  home: Home, driver: AlertDriver, force = false, clock = Date.now, current = () => true,
+  home: Home, driver: AlertDriver, taskPlan?: TaskPlan, clock = Date.now, current = () => true,
 ): Promise<AlertStatus> {
   const snapshot = await driver.snapshot();
   const now = clock();
-  const {queue, expected, seen, instant, current: low, rolling} = candidates(home, now, snapshot);
-  const scheduled = new Map(snapshot.scheduled.map(n => [n.identifier, n]));
-  const others = snapshot.scheduled.filter(n => !n.identifier.startsWith(prefix)).length;
-  const capacity = Math.max(0, Math.min(homeLimit, 240 - others));
+  const {queue, expected, seen, instant, current: low, rolling, tasks} = candidates(home, now, snapshot, taskPlan);
   const ready = snapshot.access === 'ready';
-  const selected = queue.sort((a,b) => a.at - b.at || a.notice.identifier.localeCompare(b.notice.identifier))
-    .slice(0, capacity);
-  const selectedKeys = new Set(selected.map(job => job.notice.identifier));
-  let failed = 0, count = 0;
-  async function attempt(action: () => Promise<void>) {
-    try { await action(); return true; } catch { failed++; return false; }
+  const taskReady = (snapshot.taskAccess ?? snapshot.access) === 'ready';
+  const legacy = new Map<string, Notice>();
+  for (const job of tasks?.jobs ?? []) legacy.set(legacyKey(job.notice)!, job.notice);
+  const payment = (n: Observed) => !!tasks && (n.identifier.startsWith(taskPrefix) ||
+    (typeof n.data?.taskId === 'string' && (!n.channel || n.channel === taskChannel)));
+  const managed = (n: Observed) => n.identifier.startsWith(prefix) || payment(n);
+  const enabled = (n: Notice) => n.data.taskId ? taskReady : ready;
+  function lookup(actual: Observed) {
+    const wanted = expected.get(actual.identifier);
+    if (wanted || !payment(actual)) return wanted;
+    const key = legacyKey(actual);
+    return key ? legacy.get(key) : undefined;
   }
+  // Azonnali összesítők nem foglalnak időzített helyet. Másik csatorna
+  // bejegyzéseit sosem töröljük. Az Android által ma késleltetett, még
+  // sorban álló jelzést sem ütemezzük újra.
+  const limit = snapshot.limit ?? scheduleLimit;
+  let reserved = 0;
+  const retain = new Map<string,string>();
+  for (const actual of snapshot.scheduled) {
+    if (!managed(actual)) { reserved++; continue; }
+    const wanted = lookup(actual);
+    if (!wanted || !enabled(wanted) || !same(actual, wanted)) continue;
+    if (!retain.has(wanted.identifier) || wanted.identifier === actual.identifier) {
+      retain.set(wanted.identifier, actual.identifier);
+    }
+  }
+  for (const key of retain.keys()) {
+    const trigger = expected.get(key)?.trigger;
+    if (typeof trigger === 'number' && trigger <= now) reserved++;
+  }
+  const capacity = Math.max(0, limit - reserved);
+  const available = queue.filter(job => enabled(job.notice)).sort(compareJobs);
+  const selected = available.slice(0, capacity);
+  const keys = new Set(selected.map(job => job.notice.identifier));
+  const failures = new Set<string>();
+  const rejected = new Set<string>();
+  const stale = new Set<string>();
+  const deadlineStatus = new Map<string,DeadlineAlertStatus>();
+  function problem(job: Notice | Observed, error: string) {
+    if (job.data?.kind !== 'home-deadline' || typeof job.data.focusId !== 'string') return;
+    const id = job.data.focusId;
+    deadlineStatus.set(id, {...deadlineStatus.get(id), error});
+  }
+  async function attempt(key: string, action: () => Promise<void>) {
+    try { await action(); return true; } catch { failures.add(key); return false; }
+  }
+  let changed = false;
+  let occupied = snapshot.scheduled.length;
   for (const actual of snapshot.scheduled) {
     if (!current()) break;
-    if (!actual.identifier.startsWith(prefix)) continue;
-    const wanted = expected.get(actual.identifier);
-    // Egy ma esedékes, az Android által késleltetett, még sorban álló
-    // riasztást nem küldünk ki újra, és nem töröljük az ellenőrzéskor.
+    if (!managed(actual)) continue;
+    const wanted = lookup(actual);
     const pending = wanted && typeof wanted.trigger === 'number' && wanted.trigger <= now;
-    if (!ready || !wanted || (!selectedKeys.has(actual.identifier) && !pending) || !same(actual, wanted)) {
-      await attempt(() => driver.cancel(actual.identifier));
-      scheduled.delete(actual.identifier);
+    if (wanted && retain.get(wanted.identifier) === actual.identifier && (pending || keys.has(wanted.identifier))) {
+      continue;
     }
+    changed = true;
+    stale.add(actual.identifier);
+    if (await attempt(actual.identifier, () => driver.cancel(actual.identifier))) occupied--;
   }
   for (const actual of snapshot.presented) {
     if (!current()) break;
-    if (!actual.identifier.startsWith(prefix)) continue;
-    const wanted = expected.get(actual.identifier);
-    if (!ready || !wanted || !same(actual, wanted)) await attempt(() => driver.dismiss(actual.identifier));
+    if (!managed(actual)) continue;
+    const wanted = lookup(actual);
+    if (!wanted || !enabled(wanted) || !same(actual, wanted)) {
+      if (!await attempt(actual.identifier, () => driver.dismiss(actual.identifier))) {
+        problem(actual, 'A régi értesítés nem távolítható el.');
+      }
+    }
   }
   if (ready && instant && current()) {
     const exists = snapshot.presented.some(n => n.identifier === instantId && same(n, instant));
-    if (exists || await attempt(() => driver.schedule(instant))) {
+    if (exists || await attempt(instantId, () => driver.schedule(instant))) {
       for (const r of low) seen.set(r.cycle, now);
     }
   }
-  if (ready) for (const {notice, acknowledge, at} of selected) {
+  for (const {notice} of selected) {
     if (!current()) break;
-    if (typeof notice.trigger === 'number' && notice.trigger <= clock()) continue;
-    if ((!force && scheduled.has(notice.identifier)) || await attempt(() => driver.schedule(notice))) {
-      count++;
-      for (const r of acknowledge ?? []) seen.set(r.cycle, at);
+    const key = notice.identifier;
+    if (retain.has(key) || (typeof notice.trigger === 'number' && notice.trigger <= clock())) continue;
+    if (occupied >= limit) break;
+    changed = true;
+    if (await attempt(key, () => driver.schedule(notice))) occupied++;
+    else {
+      // Az Expo a kérés tárolása után állíthatja be az Android riasztását.
+      // Elutasított művelet maradékát a következő ellenőrzés se tekintse sikernek.
+      rejected.add(key);
+      await attempt(key, () => driver.cancel(key));
     }
   }
-  // Megszakított ellenőrzéskor a soron következő futásnak még szüksége
-  // lehet a korábban ütemezett, későbbi jelzések nyugtáira.
+
+  // A sikeres Expo-hívás önmagában nem igazolja, hogy a kérés létezik.
+  // Változtatás után egyszer visszaolvassuk az egész sort; változatlan
+  // állapotnál az induló pillanatkép már elegendő.
+  const confirmed = changed ? await driver.verify() : snapshot.scheduled;
+  const actualById = new Map(confirmed.map(n => [n.identifier,n]));
+  for (const key of stale) {
+    const actual = actualById.get(key);
+    if (!actual) continue;
+    const wanted = expected.get(key);
+    if (wanted && keys.has(key) && same(actual, wanted)) continue;
+    failures.add(key);
+    problem(actual, 'A korábbi ütemezés törlése nem sikerült.');
+  }
+  const accessError = snapshot.access === 'denied' ? 'Engedélyezd a FizRutin értesítéseit a rendszerben.'
+    : !ready ? 'Az Otthon értesítési csatornája ki van kapcsolva.' : '';
+  if (accessError) {
+    for (const d of home.documents.deadlines) {
+      if (!d.archived && d.enabled) deadlineStatus.set(d.id,{error:accessError});
+    }
+  }
+  for (const job of available.slice(capacity)) {
+    problem(job.notice, 'Egy vagy több későbbi jelzés még vár a közös ütemezési keret miatt.');
+  }
+  let count = 0;
+  const verifiedAt = clock();
+  for (const {notice, acknowledge, at} of selected) {
+    if (typeof notice.trigger === 'number' && notice.trigger <= verifiedAt) continue;
+    const actual = actualById.get(retain.get(notice.identifier) ?? notice.identifier);
+    if (rejected.has(notice.identifier) || !actual || !same(actual, notice)) {
+      failures.add(notice.identifier);
+      problem(notice, 'Az ütemezést a rendszer nem igazolta vissza. Próbáld újra az ellenőrzést.');
+      continue;
+    }
+    count++;
+    for (const r of acknowledge ?? []) seen.set(r.cycle, at);
+    if (notice.data.kind === 'home-deadline') {
+      const id = notice.data.focusId!;
+      const status = deadlineStatus.get(id) ?? {};
+      if (!status.next) {
+        const date = new Date(at);
+        deadlineStatus.set(id, {...status, next: dayKey(date) + ' ' + clockFormat.format(date)});
+      }
+    }
+  }
   if (!current()) {
     for (const row of snapshot.receipts) if (!seen.has(row.cycle)) seen.set(row.cycle, row.at);
   }
   const receipts = Array.from(seen, ([cycle, at]) => ({cycle, at}));
-  if (JSON.stringify(receipts) !== JSON.stringify(snapshot.receipts)) await attempt(() => driver.persist(receipts));
-  const warning = snapshot.access === 'denied' ? 'Engedélyezd a FizRutin értesítéseit az Androidon.'
-    : snapshot.access === 'disabled' ? 'Az Otthon értesítési csatornája ki van kapcsolva.'
-    : failed ? failed + ' művelet nem sikerült. Próbáld újra az értesítések felépítését.'
-    : queue.length > capacity ? 'A keret miatt ' + (queue.length - capacity) +
-      ' későbbi jelzés még várakozik. Nyisd meg rendszeresen az alkalmazást.'
-    : '';
+  if (!snapshot.receiptsUnavailable && (receipts.length !== snapshot.receipts.length || receipts.some((row, i) =>
+    row.cycle !== snapshot.receipts[i].cycle || row.at !== snapshot.receipts[i].at))) {
+    await attempt('receipts', () => driver.persist(receipts));
+  }
+  const hasWaiting = available.length > capacity || taskReady && tasks?.overflow;
+  const messages = [
+    accessError,
+    snapshot.receiptsUnavailable ? 'A helyi készletjelzések naplója nem olvasható; az azonnali jelzések szünetelnek.' : '',
+    tasks && !taskReady && snapshot.access !== 'denied' ? 'A tételek és emlékeztetők csatornája ki van kapcsolva.' : '',
+    failures.size ? failures.size + ' értesítési hiba. Próbáld újra az ellenőrzést.' : '',
+    hasWaiting ? 'A kereten kívüli későbbi jelzések megnyitáskor kerülhetnek sorra.' : '',
+    ready && rolling ? 'A napi összesítő 30 napos ablaka megnyitáskor frissül.' : '',
+  ].filter(Boolean);
   return {
-    status: [ready ? count + ' ütemezett értesítés.' : '', warning,
-      ready && rolling ? 'A napi összesítő 30 napos ablaka megnyitáskor frissül.' : ''].filter(Boolean).join(' '),
-    warning: !!warning || rolling,
+    status: [count + ' ellenőrzött ütemezés.', ...messages].join(' '),
+    warning: !!messages.length,
+    deadlineStatus,
   };
 }

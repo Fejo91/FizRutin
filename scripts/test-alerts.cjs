@@ -3,18 +3,23 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {emptyDeadlines, newDeadline, saveRenewal} = require('../src/home/deadlines.ts');
 const {emptyStock} = require('../src/home/stockModel.ts');
-const {budapestTime, syncAlerts, channelId, homeNotificationTarget, homeLimit} = require('../src/home/alerts.ts');
+const {budapestTime, syncAlerts, channelId, homeNotificationTarget} = require('../src/home/alerts.ts');
+const {taskChannel, taskNotices, scheduleLimit} = require('../src/notifications/taskNotices.ts');
+const {shoppingId, syncShoppingState} = require('../src/notifications/shoppingState.ts');
+const rules = require('./load-app-logic.cjs')(['getOccurrenceRevealDate', 'isAnnualTaskPaidForYear','formatAmount']);
 
 function fixture() {
+  const tasks = [];
   const home = {stock:emptyStock(), documents:emptyDeadlines(), alerts:{mode:'immediate', time:'09:00'}};
   const service = {
     access:'ready', receipts:[], scheduled:[], presented:[], budapestDevice:true,
     writes:0, now: Date.parse('2027-12-01T07:59:00Z'),
     async snapshot() { return this; },
+    async verify() { return this.scheduled; },
     async schedule(job) {
       if (this.fail?.(job)) throw new Error('Teszt: az ütemezés sikertelen');
       this.writes++;
-      const notice = {...job, channel:channelId};
+      const notice = {...job, channel:job.data.taskId ? taskChannel : channelId};
       const key = job.trigger === null ? 'presented' : 'scheduled';
       this[key] = [...this[key].filter(n => n.identifier !== job.identifier), notice];
     },
@@ -22,8 +27,9 @@ function fixture() {
     async dismiss(key) { this.presented = this.presented.filter(n => n.identifier !== key); },
     async persist(rows) { this.receipts = rows; },
   };
-  const sync = (force = false) => syncAlerts(home,service,force,()=>service.now);
-  return {home,service,sync};
+  const plan = today => taskNotices(tasks, rules, today, key=>budapestTime(key,'09:00'));
+  const sync = () => syncAlerts(home,service,plan,()=>service.now);
+  return {home,service,sync,tasks,plan};
 }
 
 function low(stock, key, deferredUntil) {
@@ -65,8 +71,8 @@ test('02, 03, 05 – a rendszer valós ütemezésével egyeztet, javít, késői
   await service.cancel(delivered.identifier);
   service.presented.push(delivered);
   service.now += 120000;
-  await sync(true);
-  assert.equal(service.writes,11);
+  await sync();
+  assert.equal(service.writes,7);
   assert.equal(service.presented.length,1);
   d.due = '2028-01-01';
   d.discreet = true;
@@ -132,7 +138,7 @@ test('11, 12, 13, 34 – azonnali készletjelzés ciklusonként egyszer, összeg
   item.quantity = 1;
   await sync();
   item.quantity = 0;
-  await sync(true);
+  await sync();
   assert.equal(service.writes,1);
   low(home.stock,'b');
   await sync();
@@ -192,15 +198,224 @@ test('Napi összesítő: ismétlődő Android-jelzés, időzónaváltás és hal
 
 test('A legközelebbi jelzéseket tartja meg, részleges hiba után csak a hiányt pótolja', async () => {
   const {home,service,sync} = fixture();
-  for (let i=0; i<120; i++) home.documents.deadlines.push(newDeadline('Teszt '+i,'2028-02-29'));
-  service.fail = job => job.title === 'Teszt 3';
+  for (let i=0; i<260; i++) home.documents.deadlines.push(newDeadline('Teszt '+i,'2028-02-29'));
+  service.fail = job => !service.writes && !service.failedOnce && (service.failedOnce = job);
   const first = await sync();
   assert.equal(first.warning,true);
-  assert.ok(service.scheduled.length <= homeLimit);
+  assert.equal(service.scheduled.length, scheduleLimit - 1);
+  assert.match(first.deadlineStatus.get(service.failedOnce.data.focusId).error, /nem igazolta/);
   service.fail = undefined;
   const next = await sync();
   assert.equal(next.warning,true);
-  assert.equal(service.writes,homeLimit);
-  assert.equal(service.scheduled.length,homeLimit);
+  assert.equal(service.writes,scheduleLimit);
+  assert.equal(service.scheduled.length,scheduleLimit);
   assert.ok(service.scheduled.every(n => n.trigger === Date.parse('2027-12-01T08:00:00Z')));
+});
+
+function payment(id, extra={}) {
+  return {id, title:'Teszt '+id, itemType:'payment', dueYear:2028, dueMonth:1, dueDay:29,
+    paid:false, predictiveWindowDays:0, amount:1000, ...extra};
+}
+
+test('240 vegyes régi ütemezésből csak a legtávolabbit cseréli a holnapi okmányra', async () => {
+  const {home,service,tasks,sync} = fixture();
+  for (let i=0;i<240;i++) tasks.push(payment(String(i),{
+    dueMonth:i===239 ? 9 : 1, itemType:i%2 ? 'reminder':'payment',
+  }));
+  await sync();
+  assert.equal(service.scheduled.length,240);
+  assert.equal(service.writes,240);
+  // A korábbi alkalmazás nem adott meg stabil Expo-kulcsot.
+  for (const n of service.scheduled) n.identifier = 'legacy-' + n.data.taskId;
+  const doc = {...newDeadline('Holnapi határidő','2027-12-02'), offsets:[0]};
+  home.documents.deadlines.push(doc);
+  const report = await sync();
+  assert.equal(service.scheduled.length,240);
+  assert.equal(service.writes,241);
+  assert.equal(service.scheduled.filter(n => n.identifier.startsWith('legacy-')).length,239);
+  assert.equal(service.scheduled.some(n => n.identifier==='legacy-239'),false);
+  assert.equal(report.deadlineStatus.get(doc.id).next,'2027-12-02 09:00');
+  assert.equal(report.deadlineStatus.get(doc.id).error,undefined);
+  assert.equal(report.warning,true);
+  await sync();
+  assert.equal(service.writes,241);
+  service.scheduled.pop();
+  service.now = Date.parse('2027-12-02T09:10:00Z');
+  await sync();
+  assert.equal(service.writes,242);
+  assert.equal(service.scheduled.length,240);
+  assert.equal(service.scheduled.some(n => n.data.taskId==='239'),true);
+});
+
+test('Értesítési keret: azonos időpontra az esedékesség megelőzi az előjelzést, a többi csatorna megmarad',async()=>{
+  const {home,service,tasks,sync} = fixture();
+  service.limit = 2;
+  service.scheduled.push({identifier:'other-channel',channel:'private',trigger:service.now+9999});
+  const due = {...newDeadline('Lejárat','2027-12-02'),offsets:[0]};
+  const preview = {...newDeadline('Távolabbi','2027-12-09'),offsets:[7]};
+  home.documents.deadlines.push(preview,due);
+  tasks.push(payment('preview',{dueYear:2027,dueMonth:11,dueDay:15,predictiveWindowDays:13}));
+  const result = await sync();
+  assert.equal(service.scheduled.length, 2);
+  assert.equal(service.scheduled[0].identifier,'other-channel');
+  assert.equal(service.scheduled[1].data.focusId,due.id);
+  assert.equal(result.deadlineStatus.get(preview.id).next,undefined);
+  assert.match(result.deadlineStatus.get(preview.id).error,/keret/);
+});
+
+test('Nem igazolt ütemezésnél nem állítja, hogy az okmányra be van állítva az értesítés',async()=>{
+  const {home,service,sync}=fixture();
+  const doc={...newDeadline('Lejárat','2027-12-02'),offsets:[0]};
+  home.documents.deadlines.push(doc);
+  const schedule = service.schedule;
+  service.schedule = async () => {}; // Expo teljesült, a rendszerben mégsem szerepel
+  const missing = await sync();
+  assert.equal(missing.warning,true);
+  assert.match(missing.status,/^0 /);
+  assert.equal(missing.deadlineStatus.get(doc.id).next,undefined);
+  assert.match(missing.deadlineStatus.get(doc.id).error,/nem igazolta/);
+  service.schedule = async function(notice) {
+    await schedule.call(this,notice);
+    throw new Error('Az Android a kérés tárolása után utasította vissza az ébresztést');
+  };
+  const partial = await sync();
+  assert.equal(partial.deadlineStatus.get(doc.id).next,undefined);
+  assert.deepEqual(service.scheduled,[]);
+  service.schedule = schedule;
+  assert.equal((await sync()).warning,false);
+  service.cancel = async()=>{};
+  doc.archived = true;
+  const stale = await sync();
+  assert.equal(stale.warning,true);
+  assert.match(stale.deadlineStatus.get(doc.id).error,/törlése/);
+});
+
+test('A helyi készletjelzés-napló hibája nem állítja le a fizetést vagy az okmányt',async()=>{
+  const {home,service,sync,tasks}=fixture();
+  service.receiptsUnavailable=true;
+  low(home.stock,'a');
+  home.documents.deadlines.push({...newDeadline('Lejárat','2027-12-02'),offsets:[0]});
+  tasks.push(payment('x'));
+  const result=await sync();
+  assert.equal(result.warning,true);
+  assert.equal(service.scheduled.length,2);
+  assert.deepEqual(service.presented,[]);
+  assert.deepEqual(service.receipts,[]);
+});
+
+test('Régi és új ütemezésből csak egy marad, rendezéskor a kézbesített jelzés is eltűnik',async()=>{
+  const {tasks,service,sync}=fixture();
+  tasks.push(payment('x'));
+  await sync();
+  const first = service.scheduled[0];
+  service.scheduled.push({...first,identifier:'legacy'});
+  await sync();
+  assert.deepEqual(service.scheduled,[first]);
+  assert.equal(service.writes,1);
+  service.scheduled=[];
+  service.presented=[first,{identifier:'summary',data:{kind:'payment-summary'}}];
+  service.now=first.trigger+100;
+  await sync();
+  assert.equal(service.presented.length,2);
+  tasks[0].paid=true;
+  await sync();
+  assert.deepEqual(service.presented.map(n=>n.identifier),['summary']);
+});
+
+test('A fizetési és Otthon csatorna engedélye független', async ()=>{
+  const {home,service,sync,tasks}=fixture();
+  const doc={...newDeadline('Lejárat','2027-12-02'),offsets:[0]};
+  home.documents.deadlines.push(doc);
+  tasks.push(payment('x'));
+  service.taskAccess='disabled';
+  await sync();
+  assert.deepEqual(service.scheduled.map(n=>n.channel),[channelId]);
+  service.taskAccess='ready';
+  service.access='disabled';
+  const disabled = await sync();
+  assert.deepEqual(service.scheduled.map(n=>n.channel),[taskChannel]);
+  assert.match(disabled.deadlineStatus.get(doc.id).error,/kapcsolva/);
+  service.taskAccess=service.access='denied';
+  const denied=await sync();
+  assert.deepEqual(service.scheduled,[]);
+  assert.match(denied.deadlineStatus.get(doc.id).error,/Engedélyezd/);
+});
+
+test('Gördülő ütemezés 12-n túl: évek óta futó napi emlékeztető, heti, hónap vége és törölt nap',async()=>{
+  const {service,sync,tasks}=fixture();
+  const daily=payment('napi',{itemType:'reminder',recurrence:'napi',dueYear:2000,dueMonth:0,dueDay:1,
+    predictiveWindowDays:1, paidByOccurrence:{'2027-12-01':true}, deletedOccurrences:{'2027-12-02':true}});
+  tasks.push(daily);
+  await sync();
+  // A 3-i esedékesség 2-i előjelzése különbözik a törölt 2-i előfordulástól.
+  assert.equal(service.scheduled.length,scheduleLimit);
+  assert.equal(service.scheduled[0].trigger,budapestTime('2027-12-02','09:00'));
+  assert.equal(service.scheduled[0].title,'Újra aktuális');
+  assert.equal(service.scheduled[1].title,'Ma esedékes');
+  assert.equal(new Set(service.scheduled.map(n=>n.trigger)).size,scheduleLimit);
+  service.now = Date.parse('2027-12-18T07:00:00Z');
+  service.scheduled = service.scheduled.filter(n => n.trigger >= service.now);
+  await sync();
+  assert.equal(service.writes, scheduleLimit+16);
+  tasks.splice(0,1,
+    payment('heti',{itemType:'reminder',recurrence:'heti', dueYear:2027,dueMonth:11,dueDay:19}),
+    payment('havi',{recurrence:'havi',dueYear:2027,dueMonth:11,dueDay:31,
+      deletedOccurrences:{'2028-01-31':true},paidByMonth:{'2028-03':true}}));
+  await sync();
+  const weekly=service.scheduled.filter(n=>n.data.taskId==='heti');
+  const monthly=service.scheduled.filter(n=>n.data.taskId==='havi');
+  assert.ok(weekly.length>52);
+  assert.ok(weekly.every(n=>new Date(n.trigger).getUTCDay()===0));
+  assert.deepEqual(monthly.slice(0,3).map(n=>n.trigger),
+    ['2027-12-31','2028-02-29','2028-04-30'].map(day=>budapestTime(day,'09:00')));
+});
+
+test('Szülő, időszakos gyermek, éves előrefizetés, késői kezdés és egyedi előjelzés',async()=>{
+  const {tasks,service,sync}=fixture();
+  const root=payment('root',{recurrence:'havi',endDueMonth:3,endDueYear:2028});
+  const child=payment('child',{dueDay:1,parentTaskId:root.id,endDueMonth:2,endDueYear:2028,
+    monthlyAmount:500,paidByMonth:{'2028-02':true}});
+  tasks.push(root,child,payment('annual',{recurrence:'éves',paidByMonth:{'2028-01':true},
+    predictiveWindowDays:undefined,annualVisibleFromMonth:0}),
+    payment('late',{dueYear:2033,recurrence:'negyedéves',predictiveWindowDays:8}));
+  await sync();
+  const byId=id=>service.scheduled.filter(n=>n.data.taskId===id);
+  assert.equal(byId('child').length,0);
+  assert.equal(byId('root').length,2);
+  assert.match(byId('root')[0].body,/500/);
+  assert.equal(byId('root')[0].trigger,budapestTime('2028-03-29','09:00'));
+  assert.equal(byId('annual')[0].trigger,budapestTime('2029-01-01','09:00'));
+  assert.equal(byId('late')[0].trigger,budapestTime('2033-02-20','09:00'));
+  child.paidByMonth['2028-03']=true;
+  await sync();
+  assert.equal(byId('root').length,1);
+});
+
+test('Az állandó bevásárlólista csak tartalmi változáskor frissül, hiba és újraindítás után pótolható',async()=>{
+  let visible=[{identifier:'legacy',kind:'shopping-list'}, {identifier:'fizrutin-payment-summary'}];
+  let shows=0;
+  const adapter={
+    async presented(){ return visible; },
+    async canShow(){return true;},
+    async dismiss(id){visible=visible.filter(n=>n.identifier!==id);},
+    async show(summary){shows++;await this.dismiss(shoppingId);visible.push({...summary,identifier:shoppingId});},
+  };
+  const items = ['A','B','C','D'].map(title=>({title,completed:false,quantity:'1 db'}));
+  const refresh=()=>syncShoppingState(adapter,items,true);
+  await refresh();
+  await refresh();
+  assert.equal(shows,1);
+  assert.match(visible.at(-1).body,/és még 1/);
+  items[1].completed=true;
+  await refresh();
+  assert.equal(shows,2);
+  assert.equal(visible.length,2);
+  await adapter.dismiss(shoppingId);
+  await refresh();
+  assert.equal(shows,3);
+  await syncShoppingState(adapter,items,false);
+  assert.deepEqual(visible,[{identifier:'fizrutin-payment-summary'}]);
+  adapter.canShow=async()=>false;
+  await refresh();
+  assert.equal(shows,3);
 });
