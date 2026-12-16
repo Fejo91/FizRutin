@@ -25,13 +25,22 @@ A **Teendők → Otthon** kártyáról nyílik. Az öt alsó fül megmaradt. A h
 - **Tárolási helyek** – egymásba ágyazott, kereshető helyek. Átnevezéskor a kapcsolatok megmaradnak. Törléskor szükség esetén válassz másik helyet.
 - **Készletmozgások** – nyitás, fogyasztás, beszerzés, bevétel, korrekció, selejtezés, áthelyezés és visszavonás. A gyors ±1 utolsó művelete 9 másodpercig visszavonható. Darabos egységeknél egész számot, más egységeknél legfeljebb három tizedesjegyet használj. A tizedesvessző is működik.
 
+### Rendezés, tervezés és nyugták
+
+- A folyamatos láthatóság nem új esedékesség. Esedékesség szerinti éves tervben 12 000 Ft/alkalom mellett éves: 12 000, féléves: 24 000, negyedéves: 48 000, havi: 144 000 Ft. A rendezés a tényleges összeget módosítja. A rövid hónapok az utolsó érvényes napot használják. A lefedett időszak nézet külön osztja szét a díjakat.
+- A naptár fejlécében évszámot is beírhatsz, majd választhatsz hónapot. A kinyitott okmányon az **Ugrás a naptárban** az adott határidőhöz visz. Visszalépéskor az Otthon aloldalai megőrzik a keresést, szűrést és pozíciót. A **Listatétel megnyitása** az adott beszerzés sorait mutatja, a **Teljes lista** oldja fel a szűrőt.
+- Vásárláskor a teljes sorárat add meg. Mennyiségmódosításkor a teljes árat újra meg kell adni, a becsült egységár külön adat. Tényleges átvétel jövőbeli napra nem rögzíthető, a tervezett dátum lehet későbbi.
+- Nyugtához a gyűjtőt kézzel válaszd ki. Azonos dátum és végösszeg nem elegendő. Visszavonás után a nyugta megmarad. A **Vissza az eredeti nyugtára** a korábbi dátumra és gyűjtőbe helyezi a sort, az **Új vásárlás külön** önálló tételként számolja el. Azonos mennyiségű részátvételeknél válaszd ki a nyugtát. Összevont mennyiségnél lépj vissza, és az eredeti részleteket külön vedd át. A frissítés előtt megszűnt kapcsolatokat a program nem találja ki.
+
 ### Otthoni értesítések
 
-Az Otthon fejlécének harangjánál ellenőrizhető az Android-engedély, az ütemezés és az újraépítés. A határidők alapból 90, 30, 7 és 1 nappal előtte, valamint a lejárat napján 09:00-kor jeleznek. Az időpont és a napok tételenként módosíthatók. Diszkrét módban a megnevezés a teljes értesítésből kimarad. A számítás a budapesti naptárt követi. A tavaszi kimaradó órát előretoljuk, az őszi ismétlődő óránál az első előfordulást használjuk.
+Az Otthon fejlécének harangjánál ellenőrizhető az Android-engedély, az ütemezés és a hiányzó jelzések javítása. A határidők alapból 90, 30, 7 és 1 nappal előtte, valamint a lejárat napján 09:00-kor jeleznek. Az időpont és a napok tételenként módosíthatók. Diszkrét módban a megnevezés a teljes értesítésből kimarad. A számítás a budapesti naptárt követi. A tavaszi kimaradó órát előretoljuk, az őszi ismétlődő óránál az első előfordulást használjuk.
 
 Készlethiánynál választható az azonnali, a napi összesített és a kikapcsolt mód. A termékenkénti kapcsoló is számít. Az azonnali jelzés alapból hiányciklusonként egyszer érkezik; új ciklushoz a minimum fölé kell emelni, majd újra csökkenteni a készletet. A halasztás a választott napra új jelzést kér. A készüléken tárolt nyugtázások nem részei a JSON-nak.
 
-Az Android a már ütemezett értesítéseket az app megnyitása nélkül is kezelheti. A pontos kézbesítést a rendszer engedélyei, energiahasználati és csatornabeállításai befolyásolják. Az Otthon saját óvatossági korlátja a legközelebbi 96 jelzés, a többi értesítést beszámítva legfeljebb 240 ütemezésig. Kapacitáshiánynál figyelmeztetés jelenik meg. Más időzónában vagy halasztásnál a napi összesítő gördülő 30 napos ablakkal működik. A megnyitás, előtérbe hozás, napváltás és módosítás frissíti a tervezést. Az elmúlt előjelzéseket nem pótoljuk egyszerre. Weben nincs Android-értesítés.
+Androidon az app közös, legfeljebb **240 jövőbeli időpontot** kezelő keretet használ a fizetésekhez, hagyományos emlékeztetőkhöz, határidőkhöz és készletjelzésekhez. Ez alkalmazáson belüli korlát. A közelebbi időpont élvez elsőbbséget, egyezéskor a sürgősség, majd stabil azonosító dönt. Az állandó fizetési és bevásárlási összefoglalók külön csatornán maradnak.
+
+A korábbi 12 alkalom helyett 400 napos gördülő feladatterv készül; ha csak később van első nyitott alkalom, az is jelölhető. A napi készletösszesítő egyes esetekben 30 napos ablakkal működik. Indulás, előtérbe hozás, napváltás és módosítás frissíti a tervet. Hosszabb kihagyáskor nyisd meg az appot az utánpótláshoz. A harangnál manuálisan is kérhetsz ellenőrzést. Az okmány részletei a rendszerből visszaolvasott következő ütemezést, hibát vagy kapacitáshiányt jelzik. Ez nem igazolja a kézbesítést: az Android engedélyei, csatornái és energiatakarékossága számítanak. Weben nincs Android-értesítés.
 
 ## Adatmegőrzés
 
@@ -39,7 +48,9 @@ Az Android a már ütemezett értesítéseket az app megnyitása nélkül is kez
 - A 10-es JSON a feladatok, költések és lista mellett tartalmazza a teljes Otthon modult, kategóriákat, előzményeket és beállításokat. Készülékfüggő értesítésazonosítót nem visz át. A fájl olvasható szöveg, tartsd védett helyen. A mérethatár 20 millió karakter.
 - **Frissítéskor** a korábbi helyi adatok beolvasódnak, az új modul üresen indul. **Visszaállításkor** a teljes, 5–9. verziós mentés jóváhagyása kiüríti az abban még nem szereplő Otthon modult is. Előbb készíts friss exportot! A korábbi részleges mentés a hiányzó részeket megőrzi, ütköző kapcsolatokkal nem alkalmazható. A 10-es teljes mentés minden adatot lecserél. Az ellenőrzés megelőzi a véglegesítést.
 - Az Android AsyncStorage adatbázisához 50 MB van beállítva. A nagy értékek legfeljebb 180 000 karakteres darabokban íródnak az inaktív rekeszbe. Az új állapot egyetlen indexcserével válik olvashatóvá. A mozgásnapló külön változáskövetést kap, de a készlettel és vásárlással közösen véglegesül. Írás közben a régi és az új adatoknak egyszerre kell elférniük. A böngésző tárhelye ettől különálló és kisebb lehet.
-- Az app kétgenerációs, gördülő eszközmentést tart fenn, és a mentési hibát láthatóan jelzi.
+- A v10 JSON-formátum megmaradt. Az eredeti nyugtához visszatérés választható kapcsolati adata a `pendingReceipt`. A korábbi helyi adatok ellenőrzés után automatikusan lapozott formába kerülnek. A napló lapjai 100, a termékek 16, az igények 32, a vásárlások és a költések 64 sorosak. A végéről számozott lapok nem tolódnak el új mozgáskor. A módosult lapok és ellenőrzőösszegeik közös indexcserével válnak érvényessé. Korábbi appverzióra visszaállás előtt exportálj: a régi app a lapozott helyi tárat nem ismeri.
+- Importkor az ép kiinduló állapot ellenőrzött v10 másolata a cserével együtt rögzül. A **Beállítások → Import előtti állapot visszaállítása** a legutóbbi import előtti állapothoz visz vissza. Egy ilyen másolat marad, azt a következő import lecseréli. Helyhiánynál vagy sikertelen ellenőrzésnél a csere nem történik meg. Sérült kiinduló tárra csak teljes mentést tölts vissza: a hibás adatokat külön nyers formában őrizzük meg fejlesztői mentéshez, azok nem állíthatók vissza egy gombbal.
+- Az automatikus, kétgenerációs eszközmentés a gyors változtatásokat 5 másodpercig összegyűjti, háttérbe lépéskor megpróbálja azonnal elindítani a mentést. Az előzőleg mentett, változatlan állapotról nem készít újabb teljes JSON-t. Ez nem késlelteti a normál helyi mentést. A kézi export és a külső másolat külön állapot: a 90 napos emlékeztető csak a felhasználó által igazolt külső fájl dátumától számít.
 - A kézi JSON-exportot rendszeresen külső helyre is el kell menteni. Az alkalmazás eltávolítása, az Android „Adatok törlése” művelete, a telefon elvesztése vagy gyári visszaállítása a helyi adatokat és a helyi gördülő mentést is eltávolíthatja.
 - A csomagazonosító (`com.sheva91.FizRutin`) és az EAS-projekt azonosítója kiadások között nem változtatható meg adatvesztés nélküli frissítéshez.
 
@@ -52,7 +63,14 @@ Az Android a már ütemezett értesítéseket az app megnyitása nélkül is kez
 5. Minden automatizált teszt: `npm test`. A `test:home` a szimulált értesítéseket, hibás és megszakított mentéseket, a 2000 tételes és 30 000 mozgásos terhelést, valamint az App.tsx meglévő önellenőrzéseit is futtatja.
 6. Android JavaScript és erőforrások helyi ellenőrzése: `npx expo export --platform android --output-dir .expo-android-check`. Ez nem APK és nem helyettesíti a telefonos tesztet.
 
-Telefonos próba friss mentés után: vegyél fel egy ma lejáró határidőt pár perccel későbbi jelzéssel. Zárd be a felületet, nyisd meg a jelzésből, újítsd meg és ellenőrizd a korábbi időszakot és az egyszeri kiadást. Ellenőrizd az engedély tiltását, az újraépítést és a zárolt képernyőt is. Hozz létre egy 3 db-os, 2 minimumú és 5 célkészletű terméket automatikus listázással. Két fogyasztás után egy 4 db-os sornak kell maradnia. Kipipálás után 5 db, visszavonás után 1 db várható. Próbálj részleges átvételt, újraindítást és tesztadatokkal JSON-visszaállítást is.
+### Reprodukálható mérések
+
+Node 22.19.0, elérhető `6e7adac` Git-objektummal. Mindkét parancs csak szintetikus adatokon dolgozik. A számok egy helyi futás eredményei, nem telefonos vagy felületi válaszidők.
+
+- `npm run bench:storage` – 2000 termék, 30 000 mozgás és 100 egymás utáni −1, a tényleges mentési logikával, memóriabeli SQLite-adapterrel. Számítás 82 → 72 ms, JSON 4726 → 26 ms, többi előkészítés 15 → 91 ms, SQLite 1218 → 26 ms. Mentés összesen 5959 → 143 ms. Első írás indexszel 5 139 440 → 12 036 karakter, 100 írás 514 733 249 → 1 992 869 karakter. Mindkét állapot 30 100 mozgással, teljes egyezéssel visszaolvasható. A Node beépített SQLite-modulja ezen a verzión kísérleti.
+- `npm run bench:finance` – 3 év, 100 havi díj, 2000 költés és 2000 vásárlási sor, 11 váltott futás mediánja 36,26 → 14,60 ms. Az azonos eredményű adatsor a számítás költségét méri, az ismétlődési hibákra külön tesztek vannak a `scripts/test-finance.cjs` fájlban.
+
+Telefonos próba friss mentés után: vegyél fel egy ma lejáró határidőt pár perccel későbbi jelzéssel. Zárd be a felületet, nyisd meg a jelzésből, újítsd meg és ellenőrizd a korábbi időszakot és az egyszeri kiadást. Ellenőrizd az engedély tiltását, az ütemezés javítását és a zárolt képernyőt is. Hozz létre egy 3 db-os, 2 minimumú és 5 célkészletű terméket automatikus listázással. Két fogyasztás után egy 4 db-os sornak kell maradnia. Kipipálás után 5 db, visszavonás után 1 db várható. Próbálj részleges átvételt, újraindítást és tesztadatokkal JSON-visszaállítást is.
 
 Az állandó fizetési összefoglaló apphasználatkor (napváltáskor is), valamint az apphoz visszatéréskor frissül. Bezárt appnál az utoljára kiszámított állapot marad meg; a már ütemezett esedékességi értesítések ettől függetlenül működnek. Az értesítéshez Android-engedély és engedélyezett „Rendezetlen fizetések” csatorna szükséges. Az Android-verzió és a telefon beállításai befolyásolhatják a láthatóságot.
 
@@ -66,7 +84,10 @@ eas build --platform android --profile preview
 
 ## Fontos fájlok
 
-- `App.tsx` – képernyők, üzleti logika, import/export és helyi mentés
+- `App.tsx` – képernyők, navigáció, import/export és a modulok összekapcsolása
+- `src/finance/` – közös esedékességek, naptári összesítés, statisztikai számítás és képernyő
+- `src/home/receipts.ts`, `backupPolicy.ts`, `persistLedger.ts`, `storage.ts` – nyugtakapcsolatok, mentési szabályok és lapozott helyi tár
+- `src/notifications/` és `src/home/alerts.ts` – összefoglalók és közös ütemezés
 - `src/home/HomeScreen.tsx`, `Deadline*.tsx`, `Stock*.tsx` – Otthon, listák, kártyák és szerkesztők
 - `src/home/types.ts`, `ledger.ts`, `deadlines.ts`, `stock*.ts` – közös adatok, kapcsolatok, üzleti szabályok és ellenőrzések
 - `src/home/storage.ts`, `persistLedger.ts` – helyi tranzakció és mozgásnapló
