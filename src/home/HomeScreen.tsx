@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BackHandler, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
-import { indexAssetDates, matchesDeadline, deadlineLabel, daysLeft, type Deadline } from './deadlines';
+import { indexAssetDates, deadlineLabel, daysLeft, type Deadline } from './deadlines';
 import { stockCounts } from './stock';
 import type { Home, Ledger, Preferences } from './ledger';
 import { Button, colors as c, Field, s } from './StockControls';
+import { cardBase } from '../theme';
 import DeadlineScreen from './DeadlineScreen';
 import JournalScreen from '../garage/JournalScreen';
 import { emptyGarage, serviceDues } from '../garage/model';
@@ -39,20 +40,30 @@ const sections: [keyof typeof pages, Symbol, string][] = [
 
 function indicators(home: Home, today: string) {
   const counts = stockCounts(home.stock, today);
-  const numberOf = (filter:string) => home.documents.deadlines.filter(d => matchesDeadline(d, filter, today)).length;
-  return { ...counts, overdue: numberOf('overdue'), soon: numberOf('soon') };
+  let overdue=0, soon=0, urgent: Deadline | undefined;
+  for (const d of home.documents.deadlines) {
+    if (d.archived) continue;
+    const days=daysLeft(d.due,today);
+    if (days<0) overdue++;
+    else if (days<=90) soon++;
+    if (days<=7 && (!urgent || d.due<urgent.due)) urgent=d;
+  }
+  return { ...counts, overdue, soon, urgent };
 }
 
 const blankJournal = emptyGarage();
 
 export function HomeShortcut({home,today,open}: {home:Home;today:string;open:()=>void}) {
-  const {overdue,soon,out,low,needed,ordered} = useMemo(() => indicators(home,today), [home,today]);
+  const {overdue,soon,out,low,needed,ordered,urgent} = useMemo(() => indicators(home,today), [home,today]);
   const summary = [overdue && (overdue+' lejárt'), soon && (soon+' közelgő'), out && (out+' elfogyott'),
     low && (low+' kevés'), needed && (needed+' beszerzendő'), ordered && (ordered+' megrendelve')].filter(Boolean).join(' · ');
   return <Pressable onPress={open} accessibilityRole="button" style={[styles.tile, s.row, styles.shortcut]}>
     <Icon name="home-outline" size={25} color={c.mint}/>
     <View style={s.flex}>
       <Text style={s.name}>Otthon</Text>
+      {urgent && <Text style={[s.label,{color:urgent.due<today ? c.red : c.warn}]}>
+        {urgent.title} · {deadlineLabel(daysLeft(urgent.due,today))}
+      </Text>}
       <Text style={[s.note, (overdue || out) ? {color: c.warn} : null]}>{summary || 'Napló, határidők, leltár és beszerzések'}</Text>
     </View>
     <Icon name="chevron-right" size={22} color={c.mint}/>
@@ -118,7 +129,12 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
   const openDeadline = useCallback((id:string)=>push({page:'deadlines',focusId:id}),[push]);
   const assets = useMemo(()=>indexAssetDates(home.documents),[home.documents]);
   const assetDates = useCallback((itemId:string)=>assets.get(itemId) ?? {itemId},[assets]);
-  const goBack = () => history.length > 1 ? setHistory(stack=>stack.slice(0,-1)) : back();
+  const journalBack=useRef<(() => boolean)|undefined>(undefined);
+  const goBack = () => {
+    if (page==='journal' && journalBack.current?.()) return;
+    if (history.length > 1) setHistory(stack=>stack.slice(0,-1));
+    else back();
+  };
   const {width,fontScale} = useWindowDimensions();
   const stats = useMemo(()=>indicators(home,today), [home,today]);
   const journal = home.garage ?? blankJournal;
@@ -200,7 +216,7 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
         </Pressable>
       </ScrollView> : page==='alerts' ?
         <NotificationSettings prefs={home.alerts} save={savePreferences} notifications={notifications}/>
-        : page==='journal' ? <JournalScreen garage={journal} today={today} focusId={focusId}
+        : page==='journal' ? <JournalScreen backRef={journalBack} garage={journal} today={today} focusId={focusId}
           apply={applyJournal} calendar={calendar} statuses={notifications.journalStatus}/>
         : page==='deadlines' ? <DeadlineScreen key={key} state={home.documents} today={today} filter={filter}
           statuses={notifications.deadlineStatus} calendar={calendar} focusId={focusId} expenses={expenses} items={activeItems} apply={applyDeadline}/>
@@ -222,7 +238,7 @@ const Layer = React.memo(function Layer({visible,children}:React.PropsWithChildr
 }, (prev,next)=>!prev.visible && !next.visible);
 
 const styles = StyleSheet.create({
-  tile:{borderRadius:16,backgroundColor:c.surface,borderWidth:1,borderColor:c.line,padding:12},
+  tile:cardBase,
   shortcut:{borderColor:'#255658',backgroundColor:'#0e2833'},
   grid:{flexDirection:'row',flexWrap:'wrap',justifyContent:'space-between',rowGap:9},
   stat:{width:'48.6%',gap:4},

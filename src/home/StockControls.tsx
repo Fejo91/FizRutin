@@ -5,6 +5,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
+import { actionLabel, activeBase, cardBase, controlBase, fonts, palette, spacing } from '../theme';
 import { plain } from './types';
 
 type SymbolName = React.ComponentProps<typeof Icon>['name'];
@@ -17,14 +18,8 @@ export const inputNumber = (n?: number) => n === undefined ? '' : String(n).repl
 export const errorText = (err: unknown) =>
   err instanceof Error ? err.message : 'Nem sikerült menteni a módosítást. Próbáld újra.';
 
-const regular = 'SpaceGrotesk_400Regular';
-const medium = 'SpaceGrotesk_500Medium';
-const bold = 'SpaceGrotesk_600SemiBold';
-export const colors = {
-  background: '#07111f', surface: '#0f1d2e', elevated: '#17283e', line: '#27394d',
-  text: '#f4f7fb', soft: '#bdc9d8', muted: '#94a9c2', mint: '#5eead4', blue: '#7dd3fc',
-  warn: '#fbbf24', red: '#fb7185', ink: '#05201c',
-};
+const {regular, medium, bold}=fonts;
+export const colors=palette;
 
 export const s = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
@@ -44,18 +39,18 @@ export const s = StyleSheet.create({
   value: { color: colors.text, fontFamily: bold, fontSize: 21, lineHeight: 28, fontVariant: ['tabular-nums'] },
   note: { color: colors.soft, fontFamily: regular, fontSize: 13, lineHeight: 19 },
   meta: { color: colors.muted, fontFamily: medium, fontSize: 12, lineHeight: 17 },
-  card: { padding: 14, backgroundColor: colors.surface, borderRadius: 19, borderWidth: 1, borderColor: colors.line, gap: 10 },
+  card: { ...cardBase, gap:spacing.group },
   inset: { padding: 12, backgroundColor: colors.elevated, borderRadius: 13, gap: 8 },
   badge: { flexDirection: 'row', alignSelf: 'flex-start', alignItems: 'center', gap: 5, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 10, maxWidth: '100%' },
   badgeLabel: { fontFamily: bold, fontSize: 12, lineHeight: 16, flexShrink: 1 },
   divider: { borderTopWidth: 1, borderColor: colors.line, paddingTop: 10, gap: 10 },
   empty: { gap: 9, alignItems: 'center', paddingHorizontal: 16, paddingVertical: 26 },
-  button: { minHeight: 44, maxWidth: '100%', borderRadius: 13, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 9, justifyContent: 'center', alignItems: 'center', flexDirection: 'row', gap: 7 },
-  buttonLabel: { fontFamily: bold, fontSize: 13, lineHeight: 18, flexShrink: 1, textAlign: 'center' },
+  button: { ...controlBase, maxWidth: '100%', paddingHorizontal: 12, paddingVertical: 9, justifyContent: 'center', alignItems: 'center', flexDirection: 'row', gap: 7 },
+  buttonLabel: actionLabel,
   field: { gap: 6 },
   input: { fontFamily: medium, color: colors.text, backgroundColor: colors.surface, fontSize: 16, minWidth: 0, paddingHorizontal: 12, paddingVertical: 11, minHeight: 48, borderWidth: 1, borderColor: colors.line, borderRadius: 13 },
   pickRow: { minHeight: 46, paddingVertical: 11, paddingHorizontal: 12, borderRadius: 12, flexDirection: 'row', gap: 9, alignItems: 'center', borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface },
-  active: { backgroundColor: '#113538', borderColor: '#2a7775' },
+  active: activeBase,
   error: { borderWidth: 1, borderColor: '#884656', borderRadius: 12, backgroundColor: '#311f2b', padding: 10 },
 });
 
@@ -66,7 +61,7 @@ export function Button({ label, icon, onPress, tone = 'normal', disabled, a11y, 
   const [ink, bg, border] = {
     primary: [colors.ink, colors.mint, colors.mint],
     normal: [colors.soft, colors.elevated, colors.line],
-    danger: [colors.red, '#301e2b', '#553245'],
+    danger: [colors.red,colors.dangerSurface,colors.dangerLine],
     accent: [colors.mint, '#103339', '#255658'],
   }[tone];
   return <Pressable accessibilityRole="button" accessibilityLabel={a11y ?? label} accessibilityState={{ disabled }}

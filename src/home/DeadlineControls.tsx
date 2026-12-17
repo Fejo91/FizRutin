@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { actionLabel, activeBase, cardBase, controlBase, dangerBase, fonts, palette, spacing } from '../theme';
 import { plain } from './types';
 import {
   KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet,
@@ -9,12 +10,10 @@ import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
 
 type IconName = React.ComponentProps<typeof Icon>['name'];
 export const color = {
-  background:'#07111f', card:'#101f32', raised:'#1c2f47', border:'#28394e',
-  text:'#f4f7fb', muted:'#a7bacd', mint:'#5eead4', blue:'#7dd3fc',
-  red:'#fb7185', urgent:'#ff9870', orange:'#fdb365', warning:'#fbd56a', green:'#4ade80',
+  ...palette, card:palette.surface, raised:palette.elevated, border:palette.line,
+  urgent:'#ff9870', orange:'#fdb365', warning:palette.warn,
 };
-const regular = 'SpaceGrotesk_400Regular';
-const strong = 'SpaceGrotesk_600SemiBold';
+const {regular,bold:strong}=fonts;
 
 type ButtonProps = {
   label: string;
@@ -33,7 +32,7 @@ export function Button({label, action, icon, primary, danger, active, descriptio
       accessibilityLabel={description ?? label}
       accessibilityState={active === undefined ? undefined : {selected:active}}
       onPress={action}
-      style={({pressed})=>[s.button, active && s.active, primary && s.primary, pressed && s.pressed]}>
+      style={({pressed})=>[s.button, active && s.active, primary && s.primary, danger && dangerBase, pressed && s.pressed]}>
       {icon && <Icon name={icon} color={tint} size={18}/>}
       <Text style={[s.buttonText, {color:tint}]}>{label}</Text>
     </Pressable>
@@ -147,11 +146,11 @@ export const s = StyleSheet.create({
   row:{flexDirection:'row', flexWrap:'wrap', alignItems:'center', gap:7},
   between:{flexDirection:'row', flexWrap:'wrap', alignItems:'center', justifyContent:'space-between', gap:8},
   group:{gap:10},
-  button:{minHeight:42, borderRadius:13, flexDirection:'row', alignItems:'center', justifyContent:'center', gap:6,
-    maxWidth:'100%', paddingHorizontal:12, paddingVertical:9, borderWidth:1, borderColor:color.border, backgroundColor:color.raised},
-  buttonText:{fontFamily:strong, fontSize:13, lineHeight:18, flexShrink:1},
+  button:{...controlBase, flexDirection:'row', alignItems:'center', justifyContent:'center', gap:6,
+    maxWidth:'100%', paddingHorizontal:12, paddingVertical:9, borderColor:color.border, backgroundColor:color.raised},
+  buttonText:actionLabel,
   primary:{backgroundColor:color.mint, borderColor:color.mint},
-  active:{backgroundColor:'#113a40', borderColor:'#256461'},
+  active:activeBase,
   pressed:{opacity:0.66},
   label:{fontFamily:strong, fontSize:14, lineHeight:20, color:color.text},
   meta:{fontFamily:regular, fontSize:13, lineHeight:19, color:color.muted},
@@ -166,6 +165,6 @@ export const s = StyleSheet.create({
   footer:{padding:16, gap:10, borderTopColor:color.border, borderTopWidth:1},
   error:{fontFamily:strong, color:color.red, fontSize:14, lineHeight:20},
   sheetBody:{paddingHorizontal:16, paddingTop:6, paddingBottom:52, gap:15},
-  card:{padding:14, gap:11, backgroundColor:color.card, borderColor:color.border, borderWidth:1, borderRadius:18},
+  card:{...cardBase,gap:spacing.group},
   divider:{borderTopColor:color.border, borderTopWidth:1, paddingTop:12, gap:9},
 });
