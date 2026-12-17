@@ -102,6 +102,6 @@ export async function readRecovery(raw:string|null, files:RecoveryFiles) {
   const info=pointer(raw);
   // Régi visszaállítási másolatok és a web továbbra is közvetlen JSON-t használnak.
   const saved=info ? await readBackupFile(files(info.slot),info) : JSON.parse(raw);
-  if (saved?.version!==10 && saved?.version!==11) throw new Error('A korábbi másolat verziója érvénytelen.');
+  if (![10,11,12].includes(saved?.version)) throw new Error('A korábbi másolat verziója érvénytelen.');
   return saved;
 }

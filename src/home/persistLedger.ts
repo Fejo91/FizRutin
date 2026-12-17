@@ -63,9 +63,10 @@ export function createLedgerStorage(commit: Commit, replaceDamaged?: Commit) {
     collect(entries, keys.entries, 64, journal?.entries ?? [], prev?.entries ?? (previous ? [] : undefined));
     if (extra || saved?.active !== active) entries.push([keys.active, String(active)]);
     if (!previous || previous.home.documents !== ledger.home.documents || previous.home.alerts !== ledger.home.alerts ||
-        before?.locations !== locations || before?.categories !== categories || !!prev !== !!journal) {
+        before?.locations !== locations || before?.categories !== categories || !!prev !== !!journal ||
+        previous.home.groups !== ledger.home.groups) {
       entries.push([keys.home, JSON.stringify({documents:ledger.home.documents,alerts:ledger.home.alerts,
-        stock:{locations,categories}, layout:2, journal:!!journal})]);
+        stock:{locations,categories}, layout:ledger.home.groups ? 3 : 2, journal:!!journal, groups:ledger.home.groups})]);
     }
     const result=entries.length ? await persist(entries) : undefined;
     saved = {ledger,active};
@@ -95,17 +96,19 @@ export async function readLedgerStorage(storage: Reader) {
   if (rawHome !== null) {
     const parsed: Home & {layout?: number; journal?:boolean} = JSON.parse(rawHome);
     if (!parsed?.stock) throw incomplete();
-    if (parsed.layout === 1 || parsed.layout === 2) {
+    if (parsed.layout === 1 || parsed.layout === 2 || parsed.layout === 3) {
+      if (parsed.layout===3 ? !Array.isArray(parsed.groups) : parsed.groups!==undefined) throw incomplete();
       if (items === null || requests === null || log === null ||
           rawShopping === null || rawExpenses === null || active === null) throw incomplete();
       home = {documents:parsed.documents, alerts:parsed.alerts, stock:{...parsed.stock,
         items:JSON.parse(items), requests:JSON.parse(requests), movements:JSON.parse(log)}};
-      if (parsed.layout === 2) {
+      if (parsed.layout === 3) home.groups=parsed.groups;
+      if (parsed.layout >= 2) {
         if (typeof parsed.journal!=='boolean' || topics===null || plans===null || entries===null) throw incomplete();
         if (parsed.journal) home.garage = {vehicles:JSON.parse(topics), plans:JSON.parse(plans), entries:JSON.parse(entries)};
         else if (topics!=='[]' || plans!=='[]' || entries!=='[]') throw incomplete();
       }
-      paged = parsed.layout===2;
+      paged = parsed.layout>=2;
     } else {
       // v10: a napló az Otthonban vagy külön kulcsban is lehetett.
       if (parsed.layout !== undefined || items!==null || requests!==null) throw incomplete();

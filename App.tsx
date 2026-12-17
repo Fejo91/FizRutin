@@ -41,6 +41,7 @@ import StatisticsScreen from './src/finance/StatisticsScreen';
 import TaskDetails from './src/finance/TaskDetails';
 import { deletionPlan, effectiveTaskKind, removePlanned, type DeleteTarget } from './src/finance/taskEdit';
 import { changeStock, changeDeadline, emptyHome, validateHome, type Home, type Ledger } from './src/home/ledger';
+import { commitGroup, type ApplyGroup } from './src/home/groupActions';
 import { editShopping } from './src/home/shoppingEdit';
 import { clearCompleted, completeShopping, deleteShopping, undoShopping, type StockData } from './src/home/stock';
 import type { ReceiptChoice } from './src/home/receipts';
@@ -339,8 +340,9 @@ function createBackupPayload(
   home: Home
 ) {
   return {
-    // A naplót nem ismerő alkalmazás ne fogadhassa el csendben a bővített mentést.
-    version: home.garage ? 11 as const : 10 as const,
+    // A korábbi app ne fogadhassa el csendben az általa nem ismert adatokat.
+    version: home.groups ? 12 as const : home.garage ? 11 as const : 10 as const,
+    ...(home.groups ? {hasJournal: home.garage !== undefined} : {}),
     home,
     exportedAt: new Date().toISOString(),
     settings,
@@ -437,16 +439,16 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
   const rawVersion = Array.isArray(parsedPayload) ? undefined : parsedPayload.version;
   if (
     rawVersion !== undefined &&
-    (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 11)
+    (!Number.isInteger(rawVersion) || rawVersion < 1 || rawVersion > 12)
   ) {
     return rejectImport(
-      Number.isInteger(rawVersion) && rawVersion > 11
+      Number.isInteger(rawVersion) && rawVersion > 12
         ? 'A mentés az app egy újabb, még nem támogatott verziójából származik.'
         : 'A mentés verziószáma érvénytelen.'
     );
   }
 
-  const isCompleteBackupVersion = [5, 6, 7, 8, 9, 10, 11].includes(rawVersion);
+  const isCompleteBackupVersion = rawVersion>=5;
   if (isCompleteBackupVersion) {
     if (!parsedPayload.settings || typeof parsedPayload.settings !== 'object' || Array.isArray(parsedPayload.settings)) {
       return rejectImport(`A ${rawVersion}-os verziójú mentésből hiányoznak az érvényes beállítások.`);
@@ -463,7 +465,11 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
   }
 
   if (rawVersion >= 10) {
-    if ((rawVersion === 11) !== (parsedPayload.home?.garage !== undefined)) {
+    if ((rawVersion===12) !== (parsedPayload.home?.groups!==undefined)) {
+      return rejectImport('A mentés verziója és az eszközcsoportok tartalma nem egyezik.');
+    }
+    const hasJournal = rawVersion===12 ? parsedPayload.hasJournal : rawVersion===11;
+    if (hasJournal !== (parsedPayload.home?.garage !== undefined)) {
       return rejectImport('A mentés verziója és a napló tartalma nem egyezik.');
     }
     const badId = (v: any) => typeof v?.id !== 'string' || !v.id.trim() || v.id !== v.id.trim();
@@ -479,7 +485,7 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
       return rejectImport('Egy ismétlődő tétel szülője nem található.');
     }
   } else if (parsedPayload.home !== undefined) {
-    return rejectImport('Az Otthon adatokat csak 10-es vagy 11-es verziójú mentésből lehet beolvasni.');
+    return rejectImport('Az Otthon adatokat csak 10–12-es verziójú mentésből lehet beolvasni.');
   }
   const taskCandidates = imported.map((item) => normalizeImportedTask(item));
   const invalidIndex = taskCandidates.indexOf(null);
@@ -679,6 +685,10 @@ function App({restart}: {restart:()=>void}) {
   const [lastConfirmedAt,setLastConfirmedAt] = useState<string|null>(null);
   const [recoveryAvailable,setRecoveryAvailable] = useState(false);
   const importing = useRef(false);
+  const applyGroup = useCallback<ApplyGroup>((before,next)=>{
+    if (importing.current) throw new Error('Várd meg a visszaállítás végét.');
+    return commitGroup(ledgerRef.current,before,next,replaceLedger);
+  },[replaceLedger]);
   const [lastExportAt, setLastExportAt] = useState<string | null>(null);
   const [automaticBackupAvailable, setAutomaticBackupAvailable] = useState(false);
   const [lastAutomaticBackupAt, setLastAutomaticBackupAt] = useState<string | null>(null);
@@ -2438,7 +2448,8 @@ function App({restart}: {restart:()=>void}) {
       '• Listaelemek: ' + (backup.shoppingList?.length ?? 'változatlan'),
       version >= 10
         ? 'Az Otthon adatait is lecseréli (' + backup.home.documents.deadlines.length + ' határidő, ' + backup.home.stock.items.length + ' leltári tétel, '+(backup.home.garage?.entries.length ?? 0)+' naplóbejegyzés).'
-          + (version===10 && ledgerRef.current.home.garage ? ' A v10 mentésben még nincs Napló, így a jelenlegi naplók és tervek kikerülnek az aktív adatokból!' : '')
+          + (backup.home.groups ? ' Eszközcsoportok: '+backup.home.groups.length+'.' : ledgerRef.current.home.groups?.length ? ' A mentésben nincs eszközcsoport, a jelenlegi csoportjaid kikerülnek az aktív adatokból!' : '')
+          + (!backup.home.garage && ledgerRef.current.home.garage ? ' A mentésben nincs Napló, így a jelenlegi naplók és tervek kikerülnek az aktív adatokból!' : '')
         : version >= 5
           ? 'Ez régi mentés! Az összes jelenlegi Otthon-adat, határidő, leltár, beszerzés, napló és előzmény törlődik. Előbb készíts saját exportot!'
           : 'Részleges régi mentés. Az Otthon adatai megmaradnak.',
@@ -4381,7 +4392,7 @@ function App({restart}: {restart:()=>void}) {
             <HomeScreen active={activeTab==='Otthon'} calendar={openCalendar} key={homeTarget.revision} initial={homeTarget.route} ledger={ledger} today={homeToday}
               back={()=>navigationRef.canGoBack()?navigationRef.goBack():navigationRef.navigate('Teendők' as never)}
               openShopping={openShopping}
-              notifications={homeNotifications} applyStock={applyStock} applyDeadline={applyDeadline} applyJournal={applyJournal}
+              notifications={homeNotifications} applyStock={applyStock} applyDeadline={applyDeadline} applyJournal={applyJournal} applyGroup={applyGroup}
               savePreferences={alerts=>{
                 const current = ledgerRef.current;
                 replaceLedger({...current, home:{...current.home, alerts}});

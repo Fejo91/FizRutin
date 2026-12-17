@@ -103,6 +103,7 @@ test('Mentési hibák: sérült JSON, tárhelyhiány, méretkorlát és nem tám
   assert.match(backupError(new SyntaxError()),/JSON/);
   assert.match(backupError(new RangeError()),/túl nagy/);
   assert.throws(()=>read({...older,version:12}),/verzió/);
+  assert.throws(()=>read({...older,version:13}),/újabb/);
 });
 const fields={title:'Átnevezve',quantity:'',note:'',category:'egyéb',amount:400,date:'2025-01-02'};
 test('Kézi sor átnevezése nem olvas készletmozgást, az elavult szerkesztés nem ír felül',()=>{

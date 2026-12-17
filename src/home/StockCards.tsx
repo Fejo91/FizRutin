@@ -3,10 +3,11 @@ import { Text, View } from 'react-native';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
 import {
   InventoryItem, Procurement, StockMovement, StorageLocation,
-  effectiveStatus, isLow, isOpen, remaining, stockStatus,
+  effectiveStatus, isLow, isOpen, remaining,
 } from './stock';
 import { AssetDates, money } from './types';
 import { Badge, Button, colors, Fold, qty, s } from './StockControls';
+import { itemBadge, requestBadge } from './StockBadges';
 import type { EditMovement } from './StockItemEditor';
 import type { RequestOperation } from './StockRequestEditor';
 
@@ -60,20 +61,17 @@ export const ItemCard = memo(function ItemCard({
   item, path, pending, assetDates, open, quick, openDeadline, openRequest, today,
 }: Open & {
   item: InventoryItem; path?: string; pending?: Procurement[]; assetDates: (id: string) => AssetDates; today: string;
-  quick: (item: InventoryItem, amount: 1 | -1) => void;
+  quick: (item: InventoryItem, step:'use'|'unit'|'pack') => void;
   openDeadline: (id: string) => void; openRequest: (id: string) => void;
 }) {
   const consumable = item.kind === 'consumable';
   const dates = consumable ? undefined : assetDates(item.id);
   const low = isLow(item);
-  const attention = item.quantity < item.minimum || !item.quantity ? colors.red : colors.warn;
-  const tone = low ? attention : item.archived || (consumable && !item.monitor) ? colors.muted : consumable ? colors.mint : colors.blue;
-  const status = item.archived ? 'Archiválva' : consumable ? stockStatus(item) : item.condition || 'Tartós tárgy';
+  const badge=itemBadge(item);
   const first = pending?.[0];
   return <View style={s.card}>
     <View style={s.wrap}>
-      <Badge label={status} icon={item.archived ? 'archive-outline' : low ? 'alert-circle-outline'
-        : consumable ? 'basket-outline' : 'cube-outline'} color={tone} />
+      <Badge {...badge} />
       <Text style={[s.meta, { flexShrink: 1 }]}>{item.category}</Text>
     </View>
     <View style={{ gap: 4 }}>
@@ -86,19 +84,21 @@ export const ItemCard = memo(function ItemCard({
     </View>
     <View style={s.wrap}>
       <View style={s.grow}>
-        <Text style={[s.value, low && { color: tone }]}>{qty(item.quantity, item.unit)}</Text>
+        <Text style={[s.value, low && { color: badge.color }]}>{qty(item.quantity, item.unit)}</Text>
         {consumable && item.monitor && <Text style={s.meta}>Min. {qty(item.minimum, item.unit)} · Cél {qty(item.target, item.unit)}</Text>}
       </View>
-      {!item.archived && <View style={s.row}>
-        <Button label="−1" a11y={item.title + ' csökkentése eggyel'} disabled={item.quantity < 1} onPress={() => quick(item, -1)} />
-        <Button label="+1" a11y={item.title + ' növelése eggyel'} tone="accent" onPress={() => quick(item, 1)} />
+      {!item.archived && <View style={s.wrap}>
+        <Button label={'−1 '+item.unit} a11y={item.title + ' csökkentése eggyel'} disabled={item.quantity < 1} onPress={() => quick(item, 'use')} />
+        <Button label={'+1 '+item.unit} a11y={item.title + ' növelése eggyel'} tone="accent" onPress={() => quick(item, 'unit')} />
+        {!!item.packSize && item.packSize!==1 && <Button label={'+1 csomag ('+qty(item.packSize,item.unit)+')'}
+          icon="package-variant-closed" tone="accent" onPress={()=>quick(item,'pack')}/>}
       </View>}
     </View>
     {!!dates?.warrantyEnd && <Text style={s.note}>Garancia lejárata · {dates.warrantyEnd}</Text>}
     {!!dates?.maintenance && <Text style={s.note}>Karbantartás · {dates.maintenance}</Text>}
     {!item.archived && <View style={s.wrap}>
-      {first ? <Button grow tone="accent" icon={first.ordered ? 'truck-outline' : 'cart-outline'}
-        label={effectiveStatus(first, today) + ' · ' + qty(remaining(first), item.unit)}
+      {first ? <Button grow tone="accent" icon={requestBadge(first,today).icon}
+        label={requestBadge(first,today).label + ' · ' + qty(remaining(first), item.unit)}
         onPress={() => openRequest(first.id)} /> :
         <Button label="Beszerzés" icon="cart-plus" grow tone="accent" onPress={() => open({ type: 'request', initial: item })} />}
       <Button icon="pencil-outline" iconOnly label={'Szerkesztés: ' + item.title} onPress={() => open({ type: 'item', item })} />
@@ -133,9 +133,7 @@ export const RequestCard = memo(function RequestCard({ request, summary, item, p
   const partial = status === 'Részben átvéve';
   return <View style={s.card}>
     <View style={s.wrap}>
-      <Badge label={status} icon={deferred ? 'clock-outline' : request.ordered && active ? 'truck-outline'
-        : status === 'Átvéve' ? 'check-circle-outline' : 'cart-outline'}
-        color={deferred || partial ? colors.warn : status === 'Törölve' ? colors.muted : status === 'Átvéve' ? colors.mint : colors.blue} />
+      <Badge {...requestBadge(request,today)}/>
       <Text style={s.meta}>{request.automatic ? 'Automatikus' : 'Kézi igény'}</Text>
       {partial && (request.ordered || request.listed) &&
         <Text style={s.meta}>{request.ordered ? 'Megrendelve' : 'Bevásárlólistán'}</Text>}

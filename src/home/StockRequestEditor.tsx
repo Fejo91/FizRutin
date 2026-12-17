@@ -5,7 +5,7 @@ import {
   saveRequest, StockState,
 } from './stock';
 import { money, validDay } from './types';
-import { colors, Field, Form, inputNumber, Option, Pick, qty, s } from './StockControls';
+import { Button, colors, Field, Form, inputNumber, Option, Pick, qty, s } from './StockControls';
 import { EditorProps, price, UnitPick } from './StockItemEditor';
 
 const destinations = [
@@ -83,13 +83,18 @@ const labels = {
   defer: ['Beszerzés halasztása', 'Halasztás'],
 };
 
-export function RequestActionEditor({ action, request, today, listedAmount, apply, close }: EditorProps & {
-  action: RequestOperation; request: Procurement; today: string; listedAmount?: number;
+export function RequestActionEditor({ action, request, today, listedAmount, packSize, apply, close }: EditorProps & {
+  action: RequestOperation; request: Procurement; today: string; listedAmount?: number; packSize?: number;
 }) {
   const [date, setDate] = useState(action === 'defer' ? '' : today);
   const [quantity, setQuantity] = useState(inputNumber(remaining(request)));
   const [cost, setCost] = useState(inputNumber(listedAmount));
   const [title, save] = labels[action];
+  const choose=(value:string)=>{
+    setQuantity(value);
+    // A teljes vásárlás ára nem használható fel egy kisebb részátvételhez.
+    if (value!==quantity) setCost('');
+  };
   function submit() {
     if (action !== 'receive') {
       return apply(data => requestAction(data, request.id, action, action === 'defer' ? date : undefined));
@@ -105,11 +110,12 @@ export function RequestActionEditor({ action, request, today, listedAmount, appl
       <Text style={s.note}>Hátralévő mennyiség · {qty(remaining(request), request.unit)}</Text>
     </View>
     {action === 'receive' ? <>
-      <Field label={'Most átvett mennyiség (' + request.unit + ')'} value={quantity} set={v => {
-        setQuantity(v);
-        // A bevásárlólistán megadott teljes ár részátvételnél nem használható.
-        if (v !== quantity) setCost('');
-      }} keyboardType="decimal-pad" />
+      <Field label={'Most átvett mennyiség (' + request.unit + ')'} value={quantity} set={choose} keyboardType="decimal-pad" />
+      {!!packSize && packSize!==1 && <View style={s.wrap}>
+        <Button label={'1 '+request.unit} disabled={remaining(request)<1} onPress={()=>choose('1')}/>
+        <Button label={'1 csomag ('+qty(packSize,request.unit)+')'} icon="package-variant-closed"
+          disabled={remaining(request)<packSize} onPress={()=>choose(inputNumber(packSize))}/>
+      </View>}
       <Text style={s.meta}>Ha kevesebbet vettél át, a fennmaradó mennyiség nyitva marad.</Text>
       <Field label="Most fizetett teljes összeg (Ft)" value={cost} set={setCost} keyboardType="number-pad" placeholder="Opcionális" />
       <Field label="Vásárlás dátuma" date value={date} set={setDate} />

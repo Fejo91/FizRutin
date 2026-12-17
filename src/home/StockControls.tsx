@@ -46,7 +46,10 @@ export const s = StyleSheet.create({
   divider: { borderTopWidth: 1, borderColor: colors.line, paddingTop: 10, gap: 10 },
   empty: { gap: 9, alignItems: 'center', paddingHorizontal: 16, paddingVertical: 26 },
   button: { ...controlBase, maxWidth: '100%', paddingHorizontal: 12, paddingVertical: 9, justifyContent: 'center', alignItems: 'center', flexDirection: 'row', gap: 7 },
-  buttonLabel: actionLabel,
+  // A felirat tényleges szélessége döntsön arról, hogy elfér-e mellette
+  // még egy gomb. A 105 pontos mezőszélesség a hosszú szavakhoz túl kicsi.
+  growButton: {flexGrow: 1, flexShrink: 1, flexBasis: 'auto'},
+  buttonLabel: {...actionLabel, minWidth:0},
   field: { gap: 6 },
   input: { fontFamily: medium, color: colors.text, backgroundColor: colors.surface, fontSize: 16, minWidth: 0, paddingHorizontal: 12, paddingVertical: 11, minHeight: 48, borderWidth: 1, borderColor: colors.line, borderRadius: 13 },
   pickRow: { minHeight: 46, paddingVertical: 11, paddingHorizontal: 12, borderRadius: 12, flexDirection: 'row', gap: 9, alignItems: 'center', borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface },
@@ -66,7 +69,7 @@ export function Button({ label, icon, onPress, tone = 'normal', disabled, a11y, 
   }[tone];
   return <Pressable accessibilityRole="button" accessibilityLabel={a11y ?? label} accessibilityState={{ disabled }}
     disabled={disabled} onPress={onPress}
-    style={({ pressed }) => [s.button, grow && s.grow,
+    style={({ pressed }) => [s.button, grow && s.growButton,
       { backgroundColor: bg, borderColor: border, opacity: disabled ? 0.4 : pressed ? 0.65 : 1 }]}>
     {icon && <Icon name={icon} size={iconOnly ? 21 : 18} color={ink} />}
     {!iconOnly && <Text style={[s.buttonLabel, { color: ink }]}>{label}</Text>}

@@ -3,7 +3,7 @@ import { FlatList, Text, View } from 'react-native';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
 import {
   archiveItem, effectiveStatus, InventoryItem, isLow, isNeeded, isOpen, isOrdered,
-  movementKinds, moveStock, Procurement, remaining, requestAction, requestStatuses,
+  movementKinds, Procurement, remaining, requestAction, requestStatuses,
   stockAlerts, stockCategories, StockData, StockMovement, StorageLocation, undoMovement,
 } from './stock';
 import { AssetDates, Expense, money } from './types';
@@ -11,6 +11,7 @@ import { Button, colors, errorText, Form, Option, optionsOf, Pick, plain, qty, s
 import { CategoryEditor, EditorProps, LocationEditor, MovementEditor, StockItemEditor } from './StockItemEditor';
 import { RequestActionEditor, RequestEditor } from './StockRequestEditor';
 import { Editor, ItemCard, LocationCard, MovementCard, PurchaseSummary, RequestCard } from './StockCards';
+import { stockStep } from './groupActions';
 
 type Page = 'items' | 'requests' | 'locations' | 'movements';
 type Props = StockData & Pick<EditorProps, 'apply'> & {
@@ -127,12 +128,12 @@ export default function StockScreen({
     return () => clearTimeout(handle);
   }, [feedback]);
 
-  const quick = useCallback((item: InventoryItem, amount: 1 | -1) => {
+  const quick = useCallback((item: InventoryItem, step: 'use'|'unit'|'pack') => {
     try {
       // Mindig az aktuális állapotból számoljunk, ne a gomb utolsó kirajzolásakor látott készletből.
       let movement: StockMovement | undefined;
       const saved = apply(data => {
-        const updated = moveStock(data, item.id, amount === -1 ? 'Felhasználás' : 'Bevételezés', 1);
+        const updated = stockStep(data,item,step);
         movement = updated.stock.movements[0];
         return updated;
       });
@@ -256,8 +257,8 @@ export default function StockScreen({
       {!items && !locations && <Pick label="Leltári tétel" value={selection} set={select} options={itemOptions} empty="Minden tétel" />}
       <Button label={'Találatok · ' + rows.length} tone="accent" onPress={() => showFilters(false)} />
     </View>}
-    {searching && <View style={s.row}>
-      <Text style={[s.flex, s.label]}>{selected || 'Keresés'}</Text>
+    {searching && <View style={s.wrap}>
+      <Text style={[s.label,{flexGrow:1,flexShrink:1}]}>{selected || 'Keresés'}</Text>
       <Button label="Alaphelyzet" icon="close" onPress={reset} />
     </View>}
     <View style={s.wrap}>
@@ -306,6 +307,7 @@ export default function StockScreen({
       }
       case 'request': return <RequestEditor {...props} stock={stock} request={editor.request} initial={editor.initial} itemOptions={itemOptions} />;
       case 'action': return <RequestActionEditor {...props} request={editor.request} action={editor.action} today={today}
+        packSize={editor.request.itemId ? byId.get(editor.request.itemId)?.packSize : undefined}
         listedAmount={shopping.find(i => !i.completed && i.procurementId === editor.request.id)?.amount} />;
       case 'archive': {
         const { item } = editor;

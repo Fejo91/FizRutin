@@ -4,9 +4,10 @@ import { validateJournalExpenses } from '../garage/accounting';
 import type { AssetDates, Expense, ShoppingItem } from './types';
 import { emptyDeadlines, setAssetArchived, setAssetDates, validateDeadlines, DeadlineState, DeadlineBook } from './deadlines';
 import { emptyStock, StockData, StockState, validateStock } from './stock';
+import { validateGroups, type EquipmentGroup } from './groups';
 
 export type Preferences = { mode: 'immediate' | 'daily' | 'off'; time: string };
-export type Home = { stock: StockState; documents: DeadlineState; alerts: Preferences; garage?: Garage };
+export type Home = { stock: StockState; documents: DeadlineState; alerts: Preferences; garage?: Garage; groups?: EquipmentGroup[] };
 export type Ledger = { home: Home; expenses: Expense[]; shopping: ShoppingItem[] };
 export function emptyHome(): Home {
   return {stock: emptyStock(), documents: emptyDeadlines(), alerts: {mode: 'immediate', time: '09:00'}};
@@ -24,7 +25,8 @@ export function validateHome(input: unknown, shopping: ShoppingItem[], expenses:
   const documents = checkedDocuments(raw.documents, expenses, stock);
   const garage = raw.garage===undefined ? undefined : validateGarage(raw.garage);
   validateJournalExpenses(garage,expenses);
-  return {stock, documents, alerts: {mode: alerts.mode, time: alerts.time}, ...(garage && {garage})};
+  const groups = raw.groups===undefined ? undefined : validateGroups(raw.groups,stock,garage);
+  return {stock, documents, alerts: {mode: alerts.mode, time: alerts.time}, ...(garage && {garage}), ...(groups && {groups})};
 }
 
 function checkedDocuments(value: unknown, expenses: Expense[], stock: StockState) {

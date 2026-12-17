@@ -11,10 +11,13 @@ import DeadlineScreen from './DeadlineScreen';
 import JournalScreen from '../garage/JournalScreen';
 import { emptyGarage, serviceDues } from '../garage/model';
 import StockScreen from './StockScreen';
+import GroupsScreen, { FavoriteGroups } from './GroupsScreen';
+import type { ApplyGroup } from './groupActions';
 import type { useHomeNotifications } from './useHomeNotifications';
 
 type Symbol = React.ComponentProps<typeof Icon>['name'];
 const pages = {
+  groups:'Eszközcsoportok',
   journal:'Napló és karbantartás',
   dashboard: 'Otthon', deadlines: 'Okmányok és határidők', items: 'Otthoni leltár', requests: 'Beszerzések',
   locations: 'Tárolási helyek', movements: 'Készletmozgások', alerts: 'Értesítések',
@@ -25,6 +28,7 @@ type Props = {
   back: () => void; openShopping: (requestId?:string) => void;
   active: boolean; calendar: (date:string,id:string)=>void;
   applyStock: React.ComponentProps<typeof StockScreen>['apply'];
+  applyGroup: ApplyGroup;
   applyDeadline: React.ComponentProps<typeof DeadlineScreen>['apply'];
   applyJournal: React.ComponentProps<typeof JournalScreen>['apply'];
   notifications: ReturnType<typeof useHomeNotifications>;
@@ -33,6 +37,7 @@ type Props = {
 const sections: [keyof typeof pages, Symbol, string][] = [
   ['deadlines','calendar-clock-outline','Lejáratok, garanciák és megújítások'],
   ['items','package-variant-closed','Fogyóeszközök és tartós tárgyak'],
+  ['groups','shape-outline','Közös készlet, bontás és csere'],
   ['requests','cart-outline','Igények, rendelések és átvétel'],
   ['locations','map-marker-outline','Helyiségek, polcok és tárolók'],
   ['movements','history','A készletváltozások előzményei'],
@@ -119,7 +124,7 @@ function NotificationSettings({prefs,save,notifications}: {
   </KeyboardAvoidingView>;
 }
 
-export default function HomeScreen({active,calendar,initial,ledger,today,back,openShopping,applyStock,applyDeadline,applyJournal,notifications,savePreferences}:Props) {
+export default function HomeScreen({active,calendar,initial,ledger,today,back,openShopping,applyGroup,applyStock,applyDeadline,applyJournal,notifications,savePreferences}:Props) {
   const {home,expenses,shopping} = ledger;
   const [history,setHistory] = useState<HomeRoute[]>(()=>initial.page==='dashboard' ? [initial] : [{page:'dashboard'},initial]);
   const {page} = history[history.length-1];
@@ -169,6 +174,7 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
         const key = [page,filter,focusId,index].join('/');
         return <Layer key={key} visible={index===history.length-1 && active}>
         {page==='dashboard' ? <ScrollView contentContainerStyle={s.list}>
+        <FavoriteGroups groups={home.groups} open={push}/>
         {notifications.warning && <Pressable accessibilityRole="button" onPress={()=>push({page:'alerts'})} style={[styles.tile,s.row]}>
           <Icon name="bell-alert-outline" color={c.warn} size={22}/>
           <Text style={[s.flex,s.note,{color:c.warn}]}>{notifications.status}</Text>
@@ -189,7 +195,7 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
           {tiles.map(([label,count,icon,tint,target,filter])=>{
             const color = count ? tint : c.muted;
             return <Pressable key={filter} accessibilityRole="button" onPress={()=>push({page:target,filter})}
-              style={({pressed})=>[styles.tile,styles.stat,(width/fontScale<300)&&{width:'100%'},pressed&&styles.pressed]}>
+              style={({pressed})=>[styles.tile,styles.stat,(width/fontScale<345)&&{width:'100%'},pressed&&styles.pressed]}>
               <View style={s.row}>
                 <Icon name={icon} color={color} size={22}/>
                 <Text style={[s.value,{color}]}>{count}</Text>
@@ -217,6 +223,8 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
         </Pressable>
       </ScrollView> : page==='alerts' ?
         <NotificationSettings prefs={home.alerts} save={savePreferences} notifications={notifications}/>
+        : page==='groups' ? <GroupsScreen data={ledger} today={today} apply={applyGroup} applyStock={applyStock}
+          focusId={focusId} open={push} back={goBack}/>
         : page==='journal' ? <JournalScreen backRef={journalBack} garage={journal} today={today} focusId={focusId}
           apply={applyJournal} calendar={calendar} statuses={notifications.journalStatus}/>
         : page==='deadlines' ? <DeadlineScreen key={key} state={home.documents} today={today} filter={filter}
