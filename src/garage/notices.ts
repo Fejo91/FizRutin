@@ -6,7 +6,7 @@ const prefix = 'fizrutin-home:journal:';
 const summaryId = prefix + 'now';
 type Stage = 'soon' | 'due';
 type Reminder = { due: ServiceDue; stage: Stage; key: string };
-export type JournalReceipt = { key: string; at: number };
+export type JournalReceipt = { key: string; at: number; kmThreshold?: number };
 type ToTime = (date: string, time: string, days?: number) => number;
 
 // Egy cikluson belül ugyanazt a két fokozatot érheti el az óraállás és
@@ -15,6 +15,14 @@ type ToTime = (date: string, time: string, days?: number) => number;
 function reminder(due: ServiceDue, stage: Stage): Reminder {
   const key = [due.plan.id, due.last?.id, due.dueDate, due.dueKm, stage].join(':');
   return {due, stage, key};
+}
+
+// Az azonnali jelzés kiváltásakor érvényes határ. Így az előjelzés
+// távolságának átírása önmagában nem törli a korábbi nyugtát.
+export function journalThreshold({due,stage}:Reminder) {
+  if (due.dueKm===undefined) return undefined;
+  const threshold=due.dueKm-(stage==='soon'?due.plan.warnKm:0);
+  return due.vehicle.km!==undefined && due.vehicle.km>=threshold ? threshold : undefined;
 }
 
 function message({due,stage}: Reminder, at: number | null): Notice {
@@ -61,6 +69,7 @@ export function journalNotices(
   const active = garage ? serviceDues(garage,today).filter(d => d.plan.enabled && d.status !== 'unknown') : [];
   const jobs: Candidate[] = [];
   const sent = new Map<string,number>();
+  const thresholds = new Map<string,number>();
   const alerts: Reminder[] = [];
   const previous = new Map(stored.map(r=>[r.key,r.at]));
   const device = new Map([...scheduled,...visible].map(n=>[n.identifier,n.trigger]));
@@ -68,7 +77,8 @@ export function journalNotices(
   const cycles = new Set(active.flatMap(d => [reminder(d,'soon').key,reminder(d,'due').key]));
   // Az elküldött jelzés nyugtáját kikapcsoláskor / archiváláskor is
   // megtartjuk. A jövőbeli, lemondott ütemezést viszont nem.
-  for (const {key,at} of stored) {
+  for (const {key,at,kmThreshold} of stored) {
+    if (kmThreshold!==undefined) thresholds.set(key,kmThreshold);
     if (at <= now && live.has(key.split(':',1)[0]) &&
         (cycles.has(key) || at >= now - 60 * 86400000)) sent.set(key,at);
   }
@@ -79,6 +89,27 @@ export function journalNotices(
     const dueAt = dueDate ? toTime(dueDate,'09:00') : undefined;
     const dateDue = dueAt !== undefined && dueAt <= now;
     const dueKey = reminder(due,'due').key;
+    // Egy hibás km miatt korábban elküldött értesítést csak akkor
+    // élesítünk újra, ha már egyik feltétele sem igaz. A dátum alapján
+    // jogosan kézbesített jelzést, más tervet és más ciklust nem érintünk.
+    if (due.dueKm!==undefined && due.vehicle.km!==undefined) {
+      for (const stage of ['due','soon'] as const) {
+        const key=reminder(due,stage).key;
+        const receipt=sent.get(key);
+        if (receipt===undefined) continue;
+        const days=stage==='due'?0:plan.warnDays;
+        const at=dueDate && (stage==='due' || days>0) ? toTime(dueDate,'09:00',days) : undefined;
+        if ((at!==undefined && at<=now) || (stage==='soon'?kmSoon:kmDue)) continue;
+        const threshold=thresholds.get(key);
+        // Régi nyugta: a pontos km-határ a kulcsban van, az akkori
+        // előjelzési távolság viszont ismeretlen, arra nem következtetünk.
+        if (threshold!==undefined ? due.vehicle.km<threshold :
+            stage==='due' && (dueAt===undefined || receipt<dueAt)) {
+          sent.delete(key);
+          thresholds.delete(key);
+        }
+      }
+    }
     const reached = kmDue || dateDue || sent.has(dueKey);
     for (const stage of ['due','soon'] as const) {
       if (stage === 'soon' && (reached || due.daysLeft === 0)) continue;
@@ -103,5 +134,5 @@ export function journalNotices(
       if (kmReached || (stage === 'due' && dateDue)) alerts.push(row);
     }
   }
-  return {active,jobs,sent,alerts,instant:summary(alerts)};
+  return {active,jobs,sent,thresholds,alerts,instant:summary(alerts)};
 }

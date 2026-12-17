@@ -74,7 +74,8 @@ function readReceipts(raw: string | null): StockReceipt[] {
 async function readJournal(): Promise<JournalReceipt[]> {
   const raw = await AsyncStorage.getItem(journalKey);
   const rows = raw === null ? [] : JSON.parse(raw);
-  if (!Array.isArray(rows) || !rows.every(r => r && typeof r.key === 'string' && Number.isFinite(r.at))) {
+  if (!Array.isArray(rows) || !rows.every(r => r && typeof r.key === 'string' && Number.isFinite(r.at) &&
+      (r.kmThreshold===undefined || Number.isSafeInteger(r.kmThreshold)))) {
     throw new Error('A Napló értesítési előzménye hibás.');
   }
   return rows;

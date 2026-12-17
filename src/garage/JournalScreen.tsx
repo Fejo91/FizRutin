@@ -2,33 +2,26 @@ import React, { useMemo, useRef, useState } from 'react';
 import { FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
 import { Button, color, Selector, s } from '../home/DeadlineControls';
-import { money, plain } from '../home/types';
+import { money } from '../home/types';
 import { JournalEditor, subject, type JournalForm, type Saved } from './JournalEditors';
-import { kmText, serviceDues, type Garage, type ServiceDue, type ServiceEntry, type ServicePlan, type Vehicle } from './model';
+import { historyIndex, journalIndex, rowId, type Filter, type Row, type Tab, type ViewState } from './search';
+import { kmText, type Garage, type ServiceDue, type ServiceEntry, type ServicePlan, type Vehicle } from './model';
 
 type Status = {next?:string;error?:string};
 type Props = {
   garage:Garage; today:string; focusId?:string;
+  backRef?:React.RefObject<(() => boolean)|undefined>;
   apply:(change:(g:Garage)=>Garage)=>boolean;
   calendar:(due:string,planId:string)=>void;
   statuses:ReadonlyMap<string,Status>;
 };
-type Row =
-  | {kind:'topic'; vehicle:Vehicle}
-  | {kind:'plan'; vehicle:Vehicle; plan:ServicePlan; due?:ServiceDue}
-  | {kind:'entry'; vehicle:Vehicle; entry:ServiceEntry};
-type Tab=Row['kind'];
 const tabs:[Tab,string][]=[['plan','Tervek'],['entry','Előzmények'],['topic','Témák']];
-type Filter='all'|'attention'|'archive'|'completed'|'booked';
 const filters:[Filter,string][]=[
   ['all','Aktív'],['attention','Esedékes és közeli'],['completed','Teljesített egyszeri'],['archive','Archivált'],
 ];
 const dueColor={due:color.red,soon:color.warning,ok:color.mint,unknown:color.blue};
 const dueName={due:'Esedékes',soon:'Közeleg',ok:'Tervezett',unknown:'Nincs kiindulópont'};
-const priority={due:0,soon:1,unknown:2,ok:3};
 const info=(entry:ServiceEntry)=>[entry.date,entry.km!==undefined && kmText(entry.km)].filter(Boolean).join(' · ');
-const rowId=(row:Row)=>row.kind==='topic'?row.vehicle.id:row.kind==='entry'?row.entry.id:row.plan.id;
-const has=(needle:string,...parts:(string|undefined)[])=>!needle || plain(parts.join(' ')).includes(needle);
 
 function DueInfo({due}:{due:ServiceDue}) {
   const {status,dueKm,dueDate,kmLeft,daysLeft}=due;
@@ -77,22 +70,9 @@ function Title({title,subtitle,expanded,toggle,icon}:{
   </Pressable>;
 }
 
-export default function JournalScreen({garage,today,focusId,apply,calendar,statuses}:Props) {
-  const index=useMemo(()=>{
-    const vehicles=new Map(garage.vehicles.map(v=>[v.id,v]));
-    const plans=new Map(garage.plans.map(p=>[p.id,p]));
-    const dues=new Map(serviceDues(garage,today).map(d=>[d.plan.id,d]));
-    const planCounts=new Map<string,number>(), historyCounts=new Map<string,number>();
-    const entryCounts=new Map<string,number>();
-    for (const p of garage.plans) if (dues.has(p.id)) planCounts.set(p.vehicleId,(planCounts.get(p.vehicleId)??0)+1);
-    for (const e of garage.entries) {
-      entryCounts.set(e.vehicleId,(entryCounts.get(e.vehicleId)??0)+1);
-      if (e.planId) historyCounts.set(e.planId,(historyCounts.get(e.planId)??0)+1);
-    }
-    const active=garage.vehicles.filter(v=>!v.archived);
-    const topics=garage.vehicles.map(v=>({id:v.id,title:subject(v)+(v.archived?' · Archivált':'')}));
-    return {vehicles,plans,dues,planCounts,entryCounts,historyCounts,active,topics};
-  },[garage,today]);
+export default function JournalScreen({garage,today,focusId,apply,calendar,statuses,backRef}:Props) {
+  const history=useMemo(()=>historyIndex(garage.entries),[garage.entries]);
+  const index=useMemo(()=>journalIndex(garage,today,history),[garage,today,history]);
   const [start]=useState(()=>{
     const p=focusId ? index.plans.get(focusId) : undefined;
     const entry=focusId ? garage.entries.find(e=>e.id===focusId) : undefined;
@@ -116,47 +96,39 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
   const list=useRef<FlatList<Row>>(null);
   const current=index.vehicles.get(topic);
   const chosen=current ?? (index.active.length===1 ? index.active[0] : undefined);
-  const rows=useMemo(()=>{
-    const needle=plain(query).replace(/(\d)\s+(?=\d)/g,'$1');
-    const shown:Row[]=[];
-    if (tab==='topic') {
-      for (const v of garage.vehicles) {
-        if (v.archived===(filter==='archive') && has(needle,v.name,v.plate,v.note)) shown.push({kind:'topic',vehicle:v});
-      }
-    } else if (tab==='entry') {
-      for (const e of garage.entries) {
-        if ((topic && topic!==e.vehicleId) || (planId && planId!==e.planId) || (filter==='booked' && !e.booked)) continue;
-        const v=index.vehicles.get(e.vehicleId)!;
-        if (has(needle,e.title,e.note,e.date,fmtKm(e.km),e.workshop,v.name,v.plate,e.planId?index.plans.get(e.planId)?.title:undefined)) {
-          shown.push({kind:'entry',vehicle:v,entry:e});
-        }
-      }
-      shown.sort((a,b)=>a.kind==='entry' && b.kind==='entry'
-        ? b.entry.date.localeCompare(a.entry.date) || (b.entry.km??-1)-(a.entry.km??-1) : 0);
-    } else {
-      for (const p of garage.plans) {
-        if (topic && topic!==p.vehicleId) continue;
-        const vehicle=index.vehicles.get(p.vehicleId)!;
-        const due=index.dues.get(p.id);
-        const archived=p.archived || vehicle.archived;
-        if (filter==='archive' ? !archived : filter==='completed' ? !!due || archived : !due) continue;
-        if (filter==='attention' && due?.status!=='soon' && due?.status!=='due') continue;
-        if (has(needle,p.title,p.note,vehicle.name,vehicle.plate,due?.dueDate,fmtKm(due?.dueKm))) {
-          shown.push({kind:'plan',vehicle,plan:p,due});
-        }
-      }
-      shown.sort((a,b)=>a.kind==='plan' && b.kind==='plan' && a.due && b.due ?
-        priority[a.due.status]-priority[b.due.status] ||
-        (a.due.dueDate??'~').localeCompare(b.due.dueDate??'~') ||
-        (a.due.kmLeft??Infinity)-(b.due.kmLeft??Infinity) : 0);
-    }
-    if (pin) {
-      const i=shown.findIndex(row=>rowId(row)===pin);
-      if (i>0) shown.unshift(...shown.splice(i,1));
-    }
-    return shown;
-  },[garage,index,query,topic,tab,filter,planId,pin]);
+  const offset=useRef(0);
+  const stack=useRef<ViewState[]>([]);
+  const pending=useRef<number|undefined>(undefined);
+  const needle=React.useDeferredValue(query);
+  const rows=useMemo(()=>index.search({tab,topic,planId,filter,pin,query:needle}),[index,needle,topic,tab,filter,planId,pin]);
+  React.useLayoutEffect(()=>{
+    if (!backRef) return;
+    backRef.current=()=>{
+      const saved=stack.current.pop();
+      if (!saved) return false;
+      setTab(saved.tab);setTopic(saved.topic);setPlanId(saved.planId);setQuery(saved.query);
+      setFilter(saved.filter);setFilterOpen(saved.filterOpen);setExpanded(saved.expanded);
+      setPin(saved.pin);setCompact(saved.compact);setNotice('');
+      pending.current=saved.offset;
+      return true;
+    };
+    return ()=>{backRef.current=undefined;};
+  },[backRef]);
+  React.useLayoutEffect(()=>{
+    const target=pending.current;
+    if (target===undefined || query!==needle) return;
+    const frame=requestAnimationFrame(()=>{
+      list.current?.scrollToOffset({offset:target,animated:false});
+      pending.current=undefined;
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[rows,needle,query]);
   function show(next:Tab,vehicleId='',relatedPlan='',focus?:string,mode:Filter='all') {
+    if (next!==tab || compact || vehicleId!==topic || relatedPlan!==planId) {
+      stack.current.push({tab,topic,planId,query,filter,filterOpen,expanded,pin,compact,offset:offset.current});
+      if (stack.current.length>20) stack.current.shift();
+    }
+    pending.current=undefined;
     setTab(next);setTopic(vehicleId);setPlanId(relatedPlan);setQuery('');setFilter(mode);
     setFilterOpen(false);
     setExpanded(focus);setPin(focus);setNotice('');setCompact(false);
@@ -187,7 +159,7 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
       {mode!=='entry' && <Button primary label="Új terv" icon="plus" action={()=>setForm({kind:'plan',vehicle})}/>}
       {mode!=='plan' && <Button primary={mode==='entry'} label="Bejegyzés" icon="notebook-plus-outline"
         action={()=>setForm({kind:'entry',vehicle,plan:planId && !index.plans.get(planId)?.archived ? index.dues.get(planId)?.plan : undefined})}/>}
-      {vehicle.kind!=='general' && <Button label="Óraállás" icon="speedometer" action={()=>setForm({kind:'reading',vehicle})}/>}
+      {vehicle.kind!=='general' && <Button label="Óraállás" icon="speedometer" description={'Óraállás · '+subject(vehicle)} action={()=>setForm({kind:'reading',vehicle})}/>}
     </View>;
   }
   function render({item}:{item:Row}) {
@@ -247,6 +219,8 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
       <View style={s.row}>
         {!!due && <Button label={due.status==='unknown'?'Előzmény felvétele':'Elvégeztem'} icon="check"
           action={()=>setForm({kind:'entry',vehicle:v,plan:p})}/>}
+        {due?.dueKm!==undefined && (!chosen || compact) && <Button label="Óraállás" icon="speedometer"
+          description={'Óraállás · '+subject(v)} action={()=>setForm({kind:'reading',vehicle:v})}/>}
         {count>0 && <Button label={'Előzmények ('+count+')'} icon="history" action={()=>show('entry',v.id,p.id)}/>}
       </View>
       {open && <View style={s.divider}>
@@ -274,7 +248,7 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
     {tab==='topic'
       ? <View style={s.between}>
         <Button label="Új naplótéma" icon="plus" primary action={()=>setForm({kind:'topic'})}/>
-        <Button label="Archivált" active={filter==='archive'} action={()=>show('topic','','',undefined,filter==='archive'?'all':'archive')}/>
+        <Button label="Archivált" active={filter==='archive'} action={()=>setFilter(filter==='archive'?'all':'archive')}/>
       </View> : index.topics.length>0 && <>
         {index.topics.length>1 && <Selector options={index.topics} label="Naplótéma" selected={topic} empty="Minden téma"
           change={key=>show(tab,key,'',undefined,tab==='plan' && index.vehicles.get(key)?.archived?'archive':'all')}/>}
@@ -290,7 +264,7 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
         </Pressable>
         {filterOpen && (tab==='plan' ? <View style={s.row}>
           {filters.map(([key,title])=><Button key={key} label={title} active={key===filter}
-            action={()=>show('plan',topic,'',undefined,key)}/>)}
+            action={()=>{setFilter(key);setPin(undefined);}}/>)}
         </View>:<View style={s.row}>
           <Button label="Csak könyvelt" active={filter==='booked'}
             action={()=>setFilter(filter==='booked'?'all':'booked')}/>
@@ -302,6 +276,7 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
   </View>;
   return <View style={s.center}>
     <FlatList ref={list} data={rows} keyExtractor={row=>row.kind+':'+rowId(row)} renderItem={render}
+      onScroll={event=>{offset.current=Math.max(0,event.nativeEvent.contentOffset.y);}} scrollEventThrottle={64}
       initialNumToRender={7} windowSize={7} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
       contentContainerStyle={local.content} ListHeaderComponent={header}
       ListEmptyComponent={<View style={s.card}>
@@ -316,11 +291,10 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
   </View>;
 }
 
-const fmtKm=(km?:number)=>km===undefined ? undefined : String(km);
 const local=StyleSheet.create({
   content:{paddingHorizontal:16,paddingTop:6,paddingBottom:54,gap:12},
   line:{flexDirection:'row',alignItems:'center',gap:10,minHeight:44},
-  title:{fontFamily:'SpaceGrotesk_600SemiBold',fontSize:17,lineHeight:22,color:color.text},
-  open:{borderColor:'#2b7c7c'},
-  due:{backgroundColor:'#0c1829',borderRadius:13,padding:12},
+  title:{...s.label,fontSize:17,lineHeight:22},
+  open:{borderColor:color.mint},
+  due:{backgroundColor:color.background,borderRadius:13,padding:12},
 });

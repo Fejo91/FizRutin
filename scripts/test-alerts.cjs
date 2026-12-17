@@ -432,6 +432,99 @@ function journalFixture(extra={}, vehicle={}) {
   return {...f,garage,car,plan};
 }
 
+test('Napló: a megerősített 98 000 → 88 000 km javítás mindkét dátumot visszaépíti, ismétlés nélkül',async()=>{
+  const {saveVehicle}=require('../src/garage/model');
+  const {service,sync,home,car}=journalFixture({firstDue:'2027-01-30',firstKm:90000},{km:88000,asOf:'2027-01-01'});
+  const day='2027-01-02';
+  service.now=budapestTime(day,'12:00');
+  const adjust=km=>{home.garage=saveVehicle(home.garage,{...car,km},day,true);};
+  await sync();
+  const initial=service.scheduled;
+  assert.equal(initial.length,2);
+  adjust(98000);
+  await sync();
+  assert.equal(service.scheduled.length,0);
+  assert.equal(service.presented.length,1);
+  adjust(88000);
+  const report=await sync();
+  assert.deepEqual(service.scheduled,initial);
+  assert.equal(service.presented.length,0);
+  assert.equal(report.journalStatus.get('p').next,'2027-01-23 09:00');
+  const count=service.writes;
+  service.journalReceipts=JSON.parse(JSON.stringify(service.journalReceipts));
+  home.garage=JSON.parse(JSON.stringify(home.garage));
+  await sync();await sync();
+  assert.equal(service.writes,count);
+  adjust(89500);await sync();
+  assert.match(service.presented[0].body,/Hamarosan/);
+  assert.equal(service.scheduled.length,1);
+  adjust(90000);await sync();await sync();
+  assert.equal(service.writes,count+2);
+  assert.match(service.presented[0].body,/Esedékes/);
+  assert.equal(service.scheduled.length,0);
+  adjust(89800);await sync();
+  assert.equal(service.scheduled.length,1,'Az érvényes előjelzést nem kell megismételni.');
+  assert.equal(service.writes,count+3);
+  adjust(88000);await sync();
+  assert.equal(service.scheduled.length,2);
+  adjust(89500);await sync();await sync();
+  assert.equal(service.writes,count+5);
+});
+
+test('Napló: külön km-előjelzés és határ, érvényes dátumos nyugta és más terv érintetlen marad',async()=>{
+  const {service,sync,garage,car,plan}=journalFixture({firstDue:undefined});
+  garage.plans.push({...plan,id:'q',firstDue:'2027-11-30'});
+  car.km=9600;
+  await sync();
+  const past=service.journalReceipts.find(r=>r.key.startsWith('q:'));
+  assert.ok(past);
+  plan.warnKm=100;
+  await sync();
+  plan.warnKm=500;
+  await sync();
+  assert.equal(service.writes,1,'Figyelmeztetési távolság módosítása ne ismételjen.');
+  car.km=9000;
+  await sync();
+  assert.deepEqual(service.journalReceipts,[past]);
+  car.km=9500;
+  await sync();
+  assert.equal(service.writes,2);
+  car.km=10000;
+  await sync();
+  assert.equal(service.writes,3);
+  car.km=9000;
+  await sync();await sync();
+  assert.deepEqual(service.journalReceipts,[past]);
+  assert.equal(service.writes,3);
+});
+
+test('Napló: a már valóban lejárt dátumot nem éleszti újra az óraállás-javítás',async()=>{
+  const {service,sync,car}=journalFixture();
+  car.km=11000;
+  await sync();
+  service.presented=[];
+  service.now=budapestTime('2027-12-13','10:00');
+  car.km=9000;
+  await sync();await sync();
+  assert.equal(service.writes,1);
+  assert.equal(service.journalReceipts.length,1);
+  assert.equal(service.scheduled.length,0);
+});
+
+test('Napló: a régi formátumú téves km-határ nyugtája sem blokkolja az új ütemezést',async()=>{
+  const {service,sync,car}=journalFixture();
+  car.km=11000;
+  await sync();
+  service.journalReceipts=service.journalReceipts.map(({key,at})=>({key,at}));
+  car.km=9000;
+  await sync();
+  assert.equal(service.scheduled.length,2);
+  assert.equal(service.presented.length,0);
+  const writes=service.writes;
+  await sync();
+  assert.equal(service.writes,writes);
+});
+
 test('Napló: a km előjelzés és a határ átlépése egyszer jelez, a dátumos példányok megszűnnek',async()=>{
   const {sync,service,car,plan,garage}=journalFixture();
   const report=await sync();

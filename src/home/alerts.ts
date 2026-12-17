@@ -4,7 +4,7 @@ import { stockAlerts } from './stockModel';
 import { dayKey } from './types';
 import { compareJobs, taskPrefix, taskChannel, scheduleLimit } from '../notifications/taskNotices';
 import type { taskNotices } from '../notifications/taskNotices';
-import { journalChannel, journalNotices, type JournalReceipt } from '../garage/notices';
+import { journalChannel, journalNotices, journalThreshold, type JournalReceipt } from '../garage/notices';
 
 type Destination = { page: 'requests' | 'deadlines' | 'journal'; focusId?: string; filter?: string };
 export function homeNotificationTarget(data?: Record<string, unknown>): Destination | null {
@@ -361,7 +361,11 @@ export async function syncAlerts(
     if (fresh.length) {
       const visible = snapshot.presented.some(n => n.identifier === summary.identifier && same(n,summary));
       if (visible || await attempt(summary.identifier, () => driver.schedule(summary))) {
-        for (const row of fresh) journal.sent.set(row.key,now);
+        for (const row of fresh) {
+          journal.sent.set(row.key,now);
+          const threshold=journalThreshold(row);
+          if (threshold!==undefined) journal.thresholds.set(row.key,threshold);
+        }
       } else {
         for (const row of fresh) journalStatus.set(row.due.plan.id,{error:'Nem sikerült elküldeni az emlékeztetőt.'});
       }
@@ -423,7 +427,10 @@ export async function syncAlerts(
     }
     count++;
     for (const r of acknowledge ?? []) seen.set(r.cycle, at);
-    if (journalKey) journal.sent.set(journalKey, at);
+    if (journalKey) {
+      journal.sent.set(journalKey, at);
+      journal.thresholds.delete(journalKey);
+    }
     if (notice.data.kind === 'home-deadline' || notice.data.kind === 'home-journal') {
       const statuses = notice.data.kind === 'home-journal' ? journalStatus : deadlineStatus;
       const id = notice.data.focusId!;
@@ -436,7 +443,10 @@ export async function syncAlerts(
   }
   if (!current()) {
     for (const row of snapshot.receipts) if (!seen.has(row.cycle)) seen.set(row.cycle, row.at);
-    for (const row of snapshot.journalReceipts ?? []) if (!journal.sent.has(row.key)) journal.sent.set(row.key,row.at);
+    for (const row of snapshot.journalReceipts ?? []) if (!journal.sent.has(row.key)) {
+      journal.sent.set(row.key,row.at);
+      if (row.kmThreshold!==undefined) journal.thresholds.set(row.key,row.kmThreshold);
+    }
   }
   const receipts = Array.from(seen, ([cycle, at]) => ({cycle, at}));
   if (!snapshot.receiptsUnavailable && (receipts.length !== snapshot.receipts.length || receipts.some((row, i) =>
@@ -445,8 +455,8 @@ export async function syncAlerts(
   }
   const previous = snapshot.journalReceipts ?? [];
   if (!snapshot.journalUnreadable && (previous.length !== journal.sent.size ||
-    previous.some(row=>journal.sent.get(row.key)!==row.at))) {
-    const rows = Array.from(journal.sent, ([key, at]) => ({key,at}));
+    previous.some(row=>journal.sent.get(row.key)!==row.at || journal.thresholds.get(row.key)!==row.kmThreshold))) {
+    const rows = Array.from(journal.sent, ([key, at]) => ({key,at,kmThreshold:journal.thresholds.get(key)}));
     if (!await attempt('journal-receipts', () => driver.persistJournal(rows))) {
       for (const d of journal.active) {
         const id = d.plan.id;

@@ -2,8 +2,11 @@ require('./register-ts.cjs');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  emptyGarage, validateGarage, saveVehicle, savePlan, saveEntry, removeEntry, serviceDues, kmText,
+  emptyGarage, validateGarage, saveVehicle, savePlan, saveEntry, removeEntry, serviceDues, kmText, canCorrectReading,
 } = require('../src/garage/model');
+const {changeJournal,validateJournalExpenses}=require('../src/garage/accounting');
+const {historyIndex,journalIndex,rowId}=require('../src/garage/search');
+const {dayKey}=require('../src/home/types');
 
 const today = '2026-03-31';
 const car = { id: 'car', name: 'Tesztjármű', plate: 'ABC-123', km: 85000, asOf: '2026-01-30', archived: false };
@@ -21,6 +24,95 @@ function initial() {
   return savePlan(savePlan(g, plan), calendarPlan);
 }
 const due = (g, id = plan.id, date = today) => serviceDues(g, date).find(d => d.plan.id === id);
+
+test('Napló – forrásazonosított leolvasás és bejegyzés közös korrekciója, ismételt mentés',()=>{
+  const topic={...car,km:88000};
+  const mixed={...plan,everyMonths:12};
+  const row={...entry,km:98000,date:'2026-03-20',cost:1200,booked:true};
+  const corrected={...row,km:88000};
+  const base={vehicles:[topic],plans:[mixed],entries:[]};
+  const high=saveEntry(base,row,today);
+  assert.equal(high.vehicles[0].km,98000);
+  assert.equal(high.vehicles[0].readingSource.entryId,row.id);
+  const restart=validateGarage(JSON.parse(JSON.stringify(high)),today);
+  assert.equal(canCorrectReading(restart.vehicles[0],row,corrected),true);
+  const separate=saveEntry(restart,corrected,today);
+  assert.equal(separate.vehicles[0].km,98000);
+  assert.equal(separate.vehicles[0].readingSource,undefined);
+  const together=saveEntry(restart,corrected,today,true);
+  assert.equal(together.vehicles[0].km,88000);
+  assert.equal(due(together).dueKm,98000);
+  assert.equal(due(together).dueDate,'2027-03-20');
+  assert.equal(due(together).status,'ok');
+  assert.deepEqual(saveEntry(together,corrected,today),together);
+  assert.equal(removeEntry(high,row.id).vehicles[0].readingSource,undefined);
+  const changed=changeJournal({home:{garage:base},expenses:[]},g=>saveEntry(g,row));
+  const result=changeJournal(changed,g=>saveEntry(g,{...corrected,cost:4200},dayKey(),true));
+  assert.equal(result.home.garage.vehicles[0].km,88000);
+  assert.equal(result.expenses.length,1);
+  assert.equal(result.expenses[0].amount,4200);
+  validateJournalExpenses(result.home.garage,result.expenses);
+});
+
+test('Napló – a későbbi, újból megerősített vagy örökölt állást nem írja felül a szervizjavítás',()=>{
+  const highRow={...entry,km:98000,date:'2026-02-20'};
+  const corrected={...highRow,km:88000};
+  const high=saveEntry(initial(),highRow,today);
+  const current=high.vehicles.find(v=>v.id===car.id);
+  for (const change of [{asOf:today},{km:99000},{}]) {
+    const later=saveVehicle(high,{...current,...change},today);
+    const target=later.vehicles.find(v=>v.id===car.id);
+    assert.equal(target.readingSource,undefined);
+    assert.equal(canCorrectReading(target,highRow,corrected),false);
+    assert.throws(()=>saveEntry(later,corrected,today,true),/már nem javítható/);
+    assert.equal(due(saveEntry(later,corrected,today)).vehicle.km,change.km??98000);
+  }
+  const legacy=JSON.parse(JSON.stringify(high));
+  delete legacy.vehicles.find(v=>v.id===car.id).readingSource;
+  validateGarage(legacy,today);
+  assert.throws(()=>saveEntry(legacy,corrected,today,true));
+  assert.throws(()=>saveEntry(high,{...corrected,km:84000},today,true));
+  const [a,b]=high.vehicles;
+  const malformed={...current,readingSource:{...current.readingSource,entryId:'other'}};
+  assert.throws(()=>validateGarage({...high,vehicles:[a,b].map(v=>v.id===car.id?malformed:v)},today),/forrása/);
+  const renamed=saveVehicle(high,{...current,name:'Másik név'},today,false,true);
+  assert.equal(due(renamed).vehicle.readingSource.entryId,entry.id);
+});
+
+test('Napló – puszta leolvasáskor nincs történet- vagy pénzügyi bejárás, névváltozás frissül',()=>{
+  const row={...entry,date:'2025-01-01',booked:true,cost:14000};
+  const ledger=changeJournal({home:{garage:initial()},expenses:[]},g=>saveEntry(g,row));
+  const g=ledger.home.garage;
+  let visits=0;
+  const entries=new Proxy(g.entries,{get(t,k){if (k===Symbol.iterator) visits++;return t[k];}});
+  const checked=validateGarage({...g,entries});
+  visits=0;
+  const read=changeJournal({...ledger,home:{garage:checked}},v=>saveVehicle(v,{...car,kind:'vehicle',km:87000}));
+  assert.equal(visits,0);
+  assert.equal(read.expenses,ledger.expenses);
+  const renamed=changeJournal(read,v=>saveVehicle(v,{...car,km:87000,name:'Javított név'}));
+  assert.match(renamed.expenses[0].merchant,/Javított név/);
+  assert.throws(()=>changeJournal(read,v=>({...v,entries:[{...row,km:98000}]})),/meghaladja/);
+  assert.throws(()=>changeJournal(read,v=>saveVehicle(v,{...car,km:92000,asOf:'1026-01-01'},dayKey(),true)));
+});
+
+test('Napló – indexelt ékezet- és ezreselválasztó-független keresés, dátumsorrend és kiemelés',()=>{
+  let g=saveEntry(initial(),entry,today);
+  g=saveEntry(g,{...entry,id:'later',date:'2025-01-10',km:79000,booked:true,cost:50},today);
+  g=saveEntry(g,generalEntry,today);
+  const history=historyIndex(g.entries);
+  const {search}=journalIndex(g,today,history);
+  const find=args=>search({tab:'entry',topic:'',planId:'',filter:'all',query:'',...args}).map(rowId);
+  assert.deepEqual(find({}),['later','g1','start']);
+  assert.deepEqual(find({pin:'start'}),['start','later','g1']);
+  assert.deepEqual(find({filter:'booked'}),['later']);
+  assert.deepEqual(find({topic:car.id}),['later','start']);
+  assert.deepEqual(find({planId:plan.id,query:'jarmu'}),['later','start']);
+  assert.deepEqual(find({query:'75 000'}),['start']);
+  assert.deepEqual(find({tab:'topic',query:'szuro'}),['home']);
+  assert.deepEqual(find({tab:'plan',filter:'attention'}),['filter']);
+  assert.deepEqual(g.entries.map(e=>e.id),['g1','later','start']);
+});
 
 test('Napló – tisztán kilométeres előzmény, pontos figyelmeztetési határ és ismétlődés', () => {
   const g = initial();

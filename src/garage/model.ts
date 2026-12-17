@@ -10,6 +10,9 @@ export type Vehicle = {
   plate?: string;
   km?: number;
   asOf?: string;
+  // Csak ténylegesen automatikus emeléskor. Egy korábbi kézi leolvasás
+  // értékét és napját közös javításkor sem szabad felülírni.
+  readingSource?: { entryId:string; previousKm:number; previousDay:string };
   note?: string;
   archived: boolean;
 };
@@ -97,12 +100,17 @@ function checkVehicle(v: Vehicle, today: string) {
   check(text(v.name, 120), 'Adj nevet a naplónak, legfeljebb 120 karakterrel.');
   check(typeof v.archived === 'boolean' && text(v.note, 2000, true), 'Hibás naplóadat vagy túl hosszú megjegyzés.');
   if (v.kind === 'general') {
-    check(v.km === undefined && v.asOf === undefined && v.plate === undefined,
+    check(v.km === undefined && v.asOf === undefined && v.plate === undefined && v.readingSource === undefined,
       'Általános naplóhoz nem tartozhat rendszám vagy kilométeróra.');
   } else {
     check(text(v.plate, 24, true), 'A rendszám legfeljebb 24 karakter lehet.');
     check(integer(v.km), 'A kilométeróra állása 0 és 99 999 999 közötti egész szám legyen.');
     check(validDay(v.asOf) && v.asOf <= today, 'Az óraállás napja mai vagy korábbi érvényes dátum legyen.');
+    if (v.readingSource!==undefined) {
+      const source=v.readingSource;
+      check(object(source) && typeof source.entryId==='string' && integer(source.previousKm,0,v.km) &&
+        validDay(source.previousDay) && source.previousDay<=v.asOf,'Hibás óraállás-előzmény.');
+    }
   }
 }
 
@@ -158,15 +166,26 @@ function checkOdometer(vehicle: Vehicle, readings: ServiceEntry[]) {
   }
 }
 
+// A modell változatlan pillanatképekkel dolgozik. Az import és az explicit
+// ellenőrzés mindig végigvizsgálja az adatokat. Egy mentés eredményét csak a
+// saját, azonnali tranzakciójában használjuk fel újabb teljes ellenőrzés nélkül.
+const verified = new WeakMap<Garage,string>();
+const sourceState = new WeakMap<Garage,WeakSet<Garage>>();
+
 export function validateGarage(value: unknown, today = dayKey()): Garage {
   check(object(value) && validDay(today), 'Érvénytelen naplóadat.');
   const garage = value as Garage;
   const vehicles = indexRows(garage.vehicles, 10000, 'napló');
   const plans = indexRows(garage.plans, 50000, 'terv');
-  indexRows(garage.entries, 500000, 'bejegyzés');
+  const entries=indexRows(garage.entries, 500000, 'bejegyzés');
   const plates = new Set<string>();
   for (const vehicle of garage.vehicles) {
     checkVehicle(vehicle, today);
+    if (vehicle.readingSource) {
+      const from=entries.get(vehicle.readingSource.entryId);
+      check(from && from.vehicleId===vehicle.id && from.date===vehicle.asOf && from.km===vehicle.km,
+        'Az óraállás forrása nem egyezik a naplóbejegyzéssel.');
+    }
     if (!vehicle.archived && vehicle.plate) {
       const key = vehicle.plate.toUpperCase().replace(/[\s-]/g, '');
       check(key && !plates.has(key), 'Hiányos vagy már használt rendszám.');
@@ -198,7 +217,22 @@ export function validateGarage(value: unknown, today = dayKey()): Garage {
     }
   }
   for (const [id, rows] of byVehicle) checkOdometer(vehicles.get(id)!, rows);
+  verified.set(garage,today);
   return garage;
+}
+
+function transition(previous:Garage,next:Garage,today:string) {
+  verified.set(next,today);
+  sourceState.set(next,new WeakSet([previous]));
+  return next;
+}
+
+export function validateTransition(previous:Garage,next:Garage,today=dayKey()) {
+  if (sourceState.get(next)?.has(previous) && verified.get(next)===today) {
+    sourceState.delete(next);
+    return next;
+  }
+  return validateGarage(next,today);
 }
 
 function replace<T extends {id: string}>(array: T[], next: T) {
@@ -209,14 +243,30 @@ function replace<T extends {id: string}>(array: T[], next: T) {
   return result;
 }
 
-export function saveVehicle(g: Garage, vehicle: Vehicle, today = dayKey(), correction = false): Garage {
+export function saveVehicle(g: Garage, vehicle: Vehicle, today = dayKey(), correction = false, metadataOnly=false): Garage {
   const old = g.vehicles.find(v => v.id === vehicle.id);
   check(!old || (old.kind ?? 'vehicle') === (vehicle.kind ?? 'vehicle'), 'A napló típusa nem módosítható.');
+  // A kézi leolvasás önálló forrás, egyező értéknél is. A név, megjegyzés
+  // vagy archív állapot változtatása nem számít új leolvasásnak.
+  const keep=metadataOnly && old && old.asOf===vehicle.asOf && old.km===vehicle.km;
+  const origin=keep ? old.readingSource : undefined;
+  if (vehicle.readingSource!==origin) {
+    vehicle={...vehicle};
+    if (origin) vehicle.readingSource=origin;
+    else delete vehicle.readingSource;
+  }
   if (old && old.kind !== 'general' && !correction) {
     check(vehicle.km! >= old.km! && vehicle.asOf! >= old.asOf!,
       'Alacsonyabb vagy korábbi óraállás csak külön megerősített javítással menthető.');
   }
-  return validateGarage({...g, vehicles: replace(g.vehicles, vehicle)}, today);
+  const next={...g,vehicles:replace(g.vehicles,vehicle)};
+  // A változatlan járműazonosító, rendszám és archív állapot mellett a
+  // monoton növekvő óraállás nem érvényteleníthet egy korábbi bejegyzést.
+  if (old && old.kind!=='general' && old.plate===vehicle.plate && old.archived===vehicle.archived &&
+      vehicle.km!>=old.km! && vehicle.asOf!>=old.asOf! && verified.get(g)===today) {
+    checkVehicle(vehicle,today);
+  } else validateGarage(next,today);
+  return transition(g,next,today);
 }
 
 export function savePlan(g: Garage, plan: ServicePlan): Garage {
@@ -224,10 +274,25 @@ export function savePlan(g: Garage, plan: ServicePlan): Garage {
   check(!old || old.vehicleId === plan.vehicleId, 'A terv nem helyezhető át másik naplóba.');
   const vehicle = g.vehicles.find(v => v.id === plan.vehicleId);
   check(vehicle && !vehicle.archived, 'A tervhez aktív napló szükséges.');
-  return validateGarage({...g, plans: replace(g.plans, plan)});
+  const today=dayKey();
+  return transition(g,validateGarage({...g, plans:replace(g.plans,plan)},today),today);
 }
 
-export function saveEntry(g: Garage, entry: ServiceEntry, today = dayKey()): Garage {
+export function canCorrectReading(vehicle:Vehicle,old:ServiceEntry,entry:ServiceEntry):boolean {
+  const source=vehicle.readingSource;
+  return !!source && source.entryId===old.id && old.id===entry.id &&
+    vehicle.id===old.vehicleId && vehicle.id===entry.vehicleId &&
+    vehicle.asOf===old.date && vehicle.km===old.km && entry.km!==undefined &&
+    entry.km<vehicle.km! && entry.km>=source.previousKm && entry.date>=source.previousDay;
+}
+
+function independent(vehicle:Vehicle) {
+  const result={...vehicle};
+  delete result.readingSource;
+  return result;
+}
+
+export function saveEntry(g: Garage, entry: ServiceEntry, today = dayKey(), correctReading=false): Garage {
   const old = g.entries.find(e => e.id === entry.id);
   check(!old || old.vehicleId === entry.vehicleId, 'A bejegyzés nem helyezhető át másik naplóba.');
   const vehicle = g.vehicles.find(v => v.id === entry.vehicleId);
@@ -238,22 +303,32 @@ export function saveEntry(g: Garage, entry: ServiceEntry, today = dayKey()): Gar
       'Válassz a napló aktív tervei közül.');
   }
   let vehicles = g.vehicles;
-  if (vehicle.kind !== 'general' && entry.km !== undefined && entry.date && entry.date >= vehicle.asOf!) {
+  const source=vehicle.readingSource?.entryId===entry.id ? vehicle.readingSource : undefined;
+  if (correctReading) {
+    check(old && canCorrectReading(vehicle,old,entry),
+      'Az aktuális óraállás már nem javítható ezzel a bejegyzéssel. Ellenőrizd a jármű leolvasásait.');
+    vehicles=replace(vehicles,{...vehicle,km:entry.km,asOf:entry.date});
+  } else if (vehicle.kind !== 'general' && entry.km !== undefined && entry.date && entry.date >= vehicle.asOf!) {
     if (entry.date > vehicle.asOf!) {
       check(entry.km >= vehicle.km!, 'Az újabb bejegyzés óraállása kisebb a korábban rögzítettnél.');
     }
     if (entry.date > vehicle.asOf! || entry.km > vehicle.km!) {
-      vehicles = replace(vehicles, {...vehicle, km: entry.km, asOf: entry.date});
+      const readingSource=source ?? {entryId:entry.id,previousKm:vehicle.km!,previousDay:vehicle.asOf!};
+      vehicles = replace(vehicles, {...vehicle, km: entry.km, asOf: entry.date,readingSource});
     }
   }
-  return validateGarage({...g, vehicles, entries: replace(g.entries, entry)}, today);
+  if (vehicles===g.vehicles && source && (entry.km!==vehicle.km || entry.date!==vehicle.asOf)) {
+    vehicles=replace(vehicles,independent(vehicle));
+  }
+  return transition(g,validateGarage({...g, vehicles, entries: replace(g.entries, entry)}, today),today);
 }
 
 export function removeEntry(g: Garage, id: string): Garage {
   const entries = g.entries.filter(e => e.id !== id);
   check(entries.length !== g.entries.length, 'A bejegyzés már nem található.');
   // A mai óraállás az előzmény törlésével nem csökken.
-  return {...g, entries};
+  const source=g.vehicles.find(v=>v.readingSource?.entryId===id);
+  return {...g,entries,vehicles:source?replace(g.vehicles,independent(source)):g.vehicles};
 }
 
 function plusMonths(date: string, count: number): string {

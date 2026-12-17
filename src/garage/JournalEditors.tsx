@@ -3,7 +3,7 @@ import { Text, View } from 'react-native';
 import { Button, color, Field, Selector, Sheet, Toggle, s } from '../home/DeadlineControls';
 import { id, money, validDay } from '../home/types';
 import {
-  kmText, removeEntry, saveEntry, savePlan, saveVehicle,
+  canCorrectReading, kmText, removeEntry, saveEntry, savePlan, saveVehicle, serviceDues,
   type Garage, type ServiceEntry, type ServicePlan, type Vehicle,
 } from './model';
 
@@ -39,7 +39,25 @@ const text = (value:string)=>value.trim() || undefined;
 const fmt = (n?:number)=>n===undefined ? '' : String(n);
 const message = (error:unknown)=>error instanceof Error ? error.message : 'Nem sikerült a mentés.';
 
-function TopicEditor({vehicle,quick,today,save,close}:Props & {vehicle?:Vehicle;quick:boolean}) {
+function NextLimits({garage,today,vehicleId,planId}:{
+  garage:Garage;today:string;vehicleId:string;planId?:string;
+}) {
+  const dues=React.useMemo(()=>serviceDues(garage,today).filter(d=>d.vehicle.id===vehicleId &&
+    (!planId || d.plan.id===planId)),[garage,today,vehicleId,planId]);
+  if (!dues.length) return <Text style={s.meta}>Nincs újabb aktív esedékesség.</Text>;
+  return <View style={s.divider}>
+    <Text style={s.label}>Javítás utáni határok</Text>
+    {dues.map(d=><View key={d.plan.id} style={s.field}>
+      <Text style={s.label}>{d.plan.title}</Text>
+      <Text style={[s.meta,{color:d.status==='due'?color.red:d.status==='soon'?color.warning:color.mint}]}>
+        {[d.dueDate,d.dueKm!==undefined && kmText(d.dueKm)].filter(Boolean).join(' vagy ') || 'Nincs kiindulópont'}
+        {d.status==='due'?' · Esedékes':d.status==='soon'?' · Közeleg':''}
+      </Text>
+    </View>)}
+  </View>;
+}
+
+function TopicEditor({garage,vehicle,quick,today,save,close}:Props & {vehicle?:Vehicle;quick:boolean}) {
   const [general,setGeneral]=useState(vehicle ? vehicle.kind==='general' : true);
   const [name,setName]=useState(vehicle?.name ?? '');
   const [plate,setPlate]=useState(vehicle?.plate ?? '');
@@ -51,6 +69,16 @@ function TopicEditor({vehicle,quick,today,save,close}:Props & {vehicle?:Vehicle;
   const lower = !general && vehicle?.km!==undefined &&
     ((km.trim()!=='' && Number(km.replace(/\s/g,'')) < vehicle.km) ||
       (!!vehicle.asOf && validDay(asOf) && asOf < vehicle.asOf));
+  // Ne ellenőrizzük a teljes naplót minden egyes leütéskor.
+  const [preview,setPreview]=useState<Garage>();
+  function acknowledge(checked:boolean) {
+    setCorrection(false);setPreview(undefined);
+    if (!checked || !vehicle) return;
+    try {
+      const next=saveVehicle(garage,{...vehicle,km:number(km,'Óraállás'),asOf},today,true);
+      setPreview(next);setCorrection(true);setError('');
+    } catch (e) {setError(message(e));}
+  }
   function submit() {
     try {
       if (lower && !correction) throw new Error('Erősítsd meg a korábbi vagy kisebb óraállásra javítást.');
@@ -59,7 +87,12 @@ function TopicEditor({vehicle,quick,today,save,close}:Props & {vehicle?:Vehicle;
         plate:general?undefined:text(plate), note:text(note),
         km:general?undefined:number(km,'Óraállás'), asOf:general?undefined:asOf,
       };
-      save(g=>saveVehicle(g,next,today,lower && correction),{
+      save(g=>{
+        if (vehicle && g.vehicles.find(v=>v.id===vehicle.id)!==vehicle) {
+          throw new Error('Az óraállás közben megváltozott. Nyisd meg újra a témát.');
+        }
+        return saveVehicle(g,next,today,lower && correction,!quick);
+      },{
         vehicleId:next.id,message:quick?'Óraállás frissítve.':'Naplótéma mentve.',
       });
     } catch (e) {setError(message(e));}
@@ -77,9 +110,10 @@ function TopicEditor({vehicle,quick,today,save,close}:Props & {vehicle?:Vehicle;
     {!general && <>
       {vehicle?.km!==undefined && <Text style={s.meta}>Legutóbb · {kmText(vehicle.km)} · {vehicle.asOf}</Text>}
       <Field type="number" label="Aktuális óraállás (km)" value={km}
-        change={v=>{setKm(v);setCorrection(false);}}/>
-      <Field type="date" label="Leolvasás dátuma" value={asOf} change={v=>{setAsOf(v);setCorrection(false);}}/>
-      {lower && <Toggle label="Jóváhagyom a korábbi vagy kisebb értéket" enabled={correction} change={setCorrection}/>}
+        change={v=>{setKm(v);acknowledge(false);}}/>
+      <Field type="date" label="Leolvasás dátuma" value={asOf} change={v=>{setAsOf(v);acknowledge(false);}}/>
+      {lower && <Toggle label="Jóváhagyom a korábbi vagy kisebb értéket" enabled={correction} change={acknowledge}/>}
+      {preview && vehicle && <NextLimits garage={preview} today={today} vehicleId={vehicle.id}/>}
       <Text style={s.meta}>A kilométeres határértékeket a megadott óraállással ellenőrizzük. A telefon nem követi az utakat.</Text>
     </>}
     {!quick && <Field type="note" label="Megjegyzés" value={note} change={setNote}/>}
@@ -224,7 +258,7 @@ function EntryEditor({entry,vehicle,plan,garage,today,save,close}:Props & {
   const [draft,setDraft]=useState(()=>draftFor(entry,plan && !plan.firstDue &&
     plan.firstKm===undefined && !garage.entries.some(e=>e.planId===plan.id) ? '' : today));
   const [error,setError]=useState('');
-  const [confirm,setConfirm]=useState(false);
+  const [confirm,setConfirm]=useState<{base:Garage; next:Garage; allowJoint:boolean; joint:boolean; jointRequired:boolean}>();
   const [planId,setPlanId]=useState(entry?.planId ?? plan?.id);
   const selected=garage.plans.find(p=>p.id===planId);
   const options=React.useMemo(()=>{
@@ -238,19 +272,38 @@ function EntryEditor({entry,vehicle,plan,garage,today,save,close}:Props & {
     try {
       const updated=makeEntry(draft,title,vehicle,selected,entry);
       if (entry && !confirm) {
-        saveEntry(garage,updated,today);
+        const allowJoint=canCorrectReading(vehicle,entry,updated);
+        const jointRequired=allowJoint && updated.date>vehicle.asOf!;
+        const next=saveEntry(garage,updated,today,jointRequired);
         setError('');
-        setConfirm(true);
+        setConfirm({base:garage,next,allowJoint,joint:false,jointRequired});
         return;
       }
-      save(g=>saveEntry(g,updated,today),{vehicleId:vehicle.id,entryId:updated.id,planId,
+      save(g=>{
+        if (!confirm) return saveEntry(g,updated,today);
+        if (g!==confirm.base) throw new Error('A napló közben megváltozott. Ellenőrizd újra a bejegyzést.');
+        if (confirm.jointRequired && !confirm.joint) throw new Error('Az újabb dátum miatt csak a járművel együtt javítható. Erősítsd meg a közös javítást.');
+        return confirm.next;
+      },{vehicleId:vehicle.id,entryId:updated.id,planId,
         message:entry?'Bejegyzés javítva.':'Bejegyzés mentve.'});
     } catch (e) {setError(message(e));}
   }
-  if (confirm) return <Sheet title="Javítás megerősítése" close={()=>setConfirm(false)} save={submit} saveLabel="Javítás" error={error}>
+  if (confirm) return <Sheet title="Javítás megerősítése" close={()=>setConfirm(undefined)} save={submit} saveLabel="Javítás" error={error}>
     <Text style={s.heading}>{title}</Text>
     <Text style={s.meta}>{[subject(vehicle),draft.date,draft.km && draft.km+' km'].filter(Boolean).join(' · ')}</Text>
-    <Text style={s.label}>A módosítás az esedékességet is megváltoztathatja.</Text>
+    {confirm.jointRequired && <Text style={s.meta}>Az újabb dátumhoz tartozó alacsonyabb állást csak együtt lehet javítani.</Text>}
+    {confirm.allowJoint && <Toggle label="A jármű aktuális óraállását is javítom" enabled={confirm.joint} change={joint=>{
+      try {
+        const next=saveEntry(confirm.base,makeEntry(draft,title,vehicle,selected,entry),today,joint||confirm.jointRequired);
+        setConfirm({...confirm,next,joint});setError('');
+      } catch (e) {setError(message(e));}
+    }}/>}
+    {vehicle.km!==undefined && <Text style={s.label}>
+      Javítás utáni óraállás · {kmText(confirm.next.vehicles.find(v=>v.id===vehicle.id)!.km!)}
+    </Text>}
+    {!confirm.allowJoint && entry?.km!==undefined && Number(draft.km.replace(/\s/g,''))<entry.km &&
+      <Text style={s.meta}>A jármű leolvasását külön kezeljük. Ha szükséges, az Óraállás gombbal javíthatod.</Text>}
+    <NextLimits garage={confirm.next} today={today} vehicleId={vehicle.id} planId={confirm.joint?undefined:planId}/>
     {entry?.planId!==planId && <Text style={s.label}>Új kapcsolat · {selected?.title ?? 'Önálló bejegyzés'}</Text>}
     {entry?.booked && !draft.booked && <Text style={s.error}>A kapcsolt költés is törlődik.</Text>}
     {draft.booked && <Text style={s.label}>Kiadásként is elszámolva · {draft.cost} Ft</Text>}
@@ -294,7 +347,7 @@ export function JournalEditor(props:Props) {
     saveLabel={archived?'Visszaállítás':'Archiválás'} error={error} save={()=>{
       try {
         const message=archived?'Visszaállítva.':'Archiválva.';
-        if (topic) save(g=>saveVehicle(g,{...form.vehicle,archived:!archived},today),{vehicleId:form.vehicle.id,message});
+        if (topic) save(g=>saveVehicle(g,{...form.vehicle,archived:!archived},today,false,true),{vehicleId:form.vehicle.id,message});
         else save(g=>savePlan(g,{...form.plan,archived:!archived}),{vehicleId:form.plan.vehicleId,message});
       } catch (e) {setError(message(e));}
     }}>
