@@ -6,7 +6,16 @@ const prefix = 'fizrutin-home:journal:';
 const summaryId = prefix + 'now';
 type Stage = 'soon' | 'due';
 type Reminder = { due: ServiceDue; stage: Stage; key: string };
-export type JournalReceipt = { key: string; at: number; kmThreshold?: number };
+// A helyi előzmény nem olvasási nyugta: a telefonról eltűnt kérésről
+// nem állíthatjuk, hogy a felhasználó ténylegesen látta.
+export const deliveryStates = ['scheduled','pending','replacing','submitted','presented','unknown'] as const;
+export type JournalReceipt = {
+  key: string; at: number; kmThreshold?: number; state?: typeof deliveryStates[number];
+};
+export const deliveryLabels = {
+  scheduled:'Ütemezve', pending:'Kézbesítésre vár', replacing:'Frissítésre vár',
+  submitted:'Átadva a rendszernek', presented:'Megjelenítve', unknown:'A kézbesítés nem igazolt',
+};
 type ToTime = (date: string, time: string, days?: number) => number;
 
 // Egy cikluson belül ugyanazt a két fokozatot érheti el az óraállás és
@@ -68,19 +77,20 @@ export function journalNotices(
 ) {
   const active = garage ? serviceDues(garage,today).filter(d => d.plan.enabled && d.status !== 'unknown') : [];
   const jobs: Candidate[] = [];
-  const sent = new Map<string,number>();
-  const thresholds = new Map<string,number>();
+  const receipts = new Map<string,JournalReceipt>();
+  const waiting: {notice:Notice; key:string; at:number}[]=[];
   const alerts: Reminder[] = [];
-  const previous = new Map(stored.map(r=>[r.key,r.at]));
-  const device = new Map([...scheduled,...visible].map(n=>[n.identifier,n.trigger]));
+  const previous = new Map(stored.map(r=>[r.key,r]));
+  const queued = new Map(scheduled.map(n=>[n.identifier,n]));
+  const displayed = new Map(visible.map(n=>[n.identifier,n]));
   const live = new Set(garage?.plans.map(p=>p.id));
   const cycles = new Set(active.flatMap(d => [reminder(d,'soon').key,reminder(d,'due').key]));
   // Az elküldött jelzés nyugtáját kikapcsoláskor / archiváláskor is
   // megtartjuk. A jövőbeli, lemondott ütemezést viszont nem.
-  for (const {key,at,kmThreshold} of stored) {
-    if (kmThreshold!==undefined) thresholds.set(key,kmThreshold);
+  for (const record of stored) {
+    const {key,at}=record;
     if (at <= now && live.has(key.split(':',1)[0]) &&
-        (cycles.has(key) || at >= now - 60 * 86400000)) sent.set(key,at);
+        (cycles.has(key) || at >= now - 60 * 86400000)) receipts.set(key,record);
   }
   for (const due of active) {
     const {plan,dueDate,kmLeft} = due;
@@ -95,22 +105,21 @@ export function journalNotices(
     if (due.dueKm!==undefined && due.vehicle.km!==undefined) {
       for (const stage of ['due','soon'] as const) {
         const key=reminder(due,stage).key;
-        const receipt=sent.get(key);
+        const receipt=receipts.get(key);
         if (receipt===undefined) continue;
         const days=stage==='due'?0:plan.warnDays;
         const at=dueDate && (stage==='due' || days>0) ? toTime(dueDate,'09:00',days) : undefined;
         if ((at!==undefined && at<=now) || (stage==='soon'?kmSoon:kmDue)) continue;
-        const threshold=thresholds.get(key);
+        const threshold=receipt.kmThreshold;
         // Régi nyugta: a pontos km-határ a kulcsban van, az akkori
         // előjelzési távolság viszont ismeretlen, arra nem következtetünk.
         if (threshold!==undefined ? due.vehicle.km<threshold :
-            stage==='due' && (dueAt===undefined || receipt<dueAt)) {
-          sent.delete(key);
-          thresholds.delete(key);
+            stage==='due' && (dueAt===undefined || receipt.at<dueAt)) {
+          receipts.delete(key);
         }
       }
     }
-    const reached = kmDue || dateDue || sent.has(dueKey);
+    const reached = kmDue || dateDue || receipts.has(dueKey);
     for (const stage of ['due','soon'] as const) {
       if (stage === 'soon' && (reached || due.daysLeft === 0)) continue;
       const row = reminder(due,stage);
@@ -119,20 +128,32 @@ export function journalNotices(
       const kmReached = stage === 'due' ? kmDue : kmSoon;
       if (at !== undefined) {
         const notice = message(row,at);
-        const onDevice = device.get(notice.identifier) === at;
-        if (at <= now && (previous.get(row.key) === at || onDevice)) {
-          // Az igazolt ütemezés vagy még a rendszerben várakozik, vagy
-          // már elsült. Egyik esetben sem küldünk azonnali másolatot.
-          sent.set(row.key,at);
-          if (onDevice) jobs.push({notice,at,priority:2*days,journalKey:row.key});
+        const old=previous.get(row.key);
+        const pending=queued.get(notice.identifier);
+        const shown=displayed.get(notice.identifier);
+        const present=shown && (shown.trigger===at || (shown.trigger===null && old?.at===at));
+        if (at<=now && (old?.at===at || pending?.trigger===at || present)) {
+          const key=row.key;
+          if (present) {
+            receipts.set(key,{key,at,state:'presented'});
+            jobs.push({notice:{...notice,trigger:shown.trigger},at,priority:2*days,journalKey:key});
+          } else if (pending?.trigger===at || (old?.at===at && old.state==='replacing')) {
+            receipts.set(key,{key,at,state:pending?.trigger===at?'pending':'replacing'});
+            waiting.push({notice,key,at});
+            jobs.push({notice,at,priority:2*days,journalKey:key});
+          } else if (old?.state!=='presented' && old?.state!=='submitted') {
+            // Az időzítés már eltűnt, de akár kézzel is bezárhatták.
+            // Újraküldés nélkül, ismeretlen kézbesítéssel őrizzük meg.
+            receipts.set(key,{key,at,state:'unknown'});
+          }
           continue;
         }
-        if (at > now && !kmReached && !sent.has(row.key)) {
+        if (at > now && !kmReached && !receipts.has(row.key)) {
           jobs.push({notice,at,priority:2*days,journalKey:row.key});
         }
       }
       if (kmReached || (stage === 'due' && dateDue)) alerts.push(row);
     }
   }
-  return {active,jobs,sent,thresholds,alerts,instant:summary(alerts)};
+  return {active,jobs,receipts,waiting,alerts,cycles,instant:summary(alerts)};
 }

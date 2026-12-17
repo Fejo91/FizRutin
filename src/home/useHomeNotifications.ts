@@ -9,7 +9,7 @@ import type { Task } from '../../App';
 import { taskChannel, taskNotices, type NotificationRules } from '../notifications/taskNotices';
 import { emptyDeadlines } from './deadlines';
 import { emptyStock } from './stockModel';
-import { journalChannel, type JournalReceipt } from '../garage/notices';
+import { deliveryStates, journalChannel, type JournalReceipt } from '../garage/notices';
 
 const receiptKey = '@fizrutin/home-processed-cycles';
 const journalKey = '@fizrutin/journal-notices';
@@ -75,6 +75,7 @@ async function readJournal(): Promise<JournalReceipt[]> {
   const raw = await AsyncStorage.getItem(journalKey);
   const rows = raw === null ? [] : JSON.parse(raw);
   if (!Array.isArray(rows) || !rows.every(r => r && typeof r.key === 'string' && Number.isFinite(r.at) &&
+      (r.state===undefined || deliveryStates.includes(r.state)) &&
       (r.kmThreshold===undefined || Number.isSafeInteger(r.kmThreshold)))) {
     throw new Error('A Napló értesítési előzménye hibás.');
   }
@@ -109,6 +110,7 @@ const driver: AlertDriver = {
     };
   },
   verify: readScheduled,
+  verifyPresented: async () => (await Notifications.getPresentedNotificationsAsync()).map(n=>observed(n.request)),
   cancel: identifier => Notifications.cancelScheduledNotificationAsync(identifier),
   dismiss: identifier => Notifications.dismissNotificationAsync(identifier),
   persist: rows => AsyncStorage.setItem(receiptKey, JSON.stringify(rows)),

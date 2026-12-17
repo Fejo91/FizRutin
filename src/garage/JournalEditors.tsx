@@ -3,7 +3,7 @@ import { Text, View } from 'react-native';
 import { Button, color, Field, Selector, Sheet, Toggle, s } from '../home/DeadlineControls';
 import { id, money, validDay } from '../home/types';
 import {
-  canCorrectReading, kmText, removeEntry, saveEntry, savePlan, saveVehicle, serviceDues,
+  canCorrectReading, initialPlanEntry, kmText, removeEntry, saveEntry, savePlan, saveVehicle, serviceDues,
   type Garage, type ServiceEntry, type ServicePlan, type Vehicle,
 } from './model';
 
@@ -186,6 +186,7 @@ function PlanEditor({vehicle,plan,garage,today,save,close}:Props & {vehicle:Vehi
   const [last,setLast]=useState(()=>draftFor());
   const [error,setError]=useState('');
   const history=!!plan && garage.entries.some(e=>e.planId===plan.id);
+  const recurring=!!(months.trim() || (!general && km.trim()));
   const timed=!!(months || firstDue);
   const measured=!!(km || firstKm);
   function submit() {
@@ -197,7 +198,7 @@ function PlanEditor({vehicle,plan,garage,today,save,close}:Props & {vehicle:Vehi
         warnDays:timed ? number(days,'Nap') ?? 0 : 0, warnKm:measured ? number(warn,'Kilométer') ?? 0 : 0,
         note:text(note), enabled, discreet,
       };
-      const entry=withLast ? makeEntry(last,title,vehicle,next) : undefined;
+      const entry=initialPlanEntry(next,withLast && !history,()=>makeEntry(last,title,vehicle,next));
       save(g=>{
         const updated=savePlan(g,next);
         return entry ? saveEntry(updated,entry,today) : updated;
@@ -229,7 +230,10 @@ function PlanEditor({vehicle,plan,garage,today,save,close}:Props & {vehicle:Vehi
           {[10000,15000,60000].map(n=><Button key={n} label={kmText(n)} active={Number(km)===n} action={()=>setKm(String(n))}/>)}
         </View>
       </>}
-      {!history && (!!months || !!km || withLast) && <>
+      {!history && withLast && !recurring && <Text style={s.meta}>
+        Egyszeri tervként mentjük. Az előző elvégzés nem kerül a naplóba.
+      </Text>}
+      {!history && recurring && <>
         <Toggle label="Az utolsó elvégzést is rögzítem" enabled={withLast} change={setWithLast}/>
         {withLast && <View style={s.card}>
           <Text style={s.meta}>A következő alkalom ettől az előzménytől számít.</Text>

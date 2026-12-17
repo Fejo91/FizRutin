@@ -2,10 +2,13 @@ require('./register-ts.cjs');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  emptyGarage, validateGarage, saveVehicle, savePlan, saveEntry, removeEntry, serviceDues, kmText, canCorrectReading,
+  emptyGarage, validateGarage, saveVehicle, savePlan, saveEntry, removeEntry, serviceDues, kmText, canCorrectReading, initialPlanEntry,
 } = require('../src/garage/model');
 const {changeJournal,validateJournalExpenses}=require('../src/garage/accounting');
-const {historyIndex,journalIndex,rowId}=require('../src/garage/search');
+const {historyIndex,journalIndex,journalFocus,rowId}=require('../src/garage/search');
+const {overview}=require('../src/garage/overview');
+const {journalNotices}=require('../src/garage/notices');
+const {budapestTime}=require('../src/home/alerts');
 const {dayKey}=require('../src/home/types');
 
 const today = '2026-03-31';
@@ -114,6 +117,48 @@ test('Napló – indexelt ékezet- és ezreselválasztó-független keresés, d�
   assert.deepEqual(g.entries.map(e=>e.id),['g1','later','start']);
 });
 
+test('Napló – közös index, lusta naptár, változatlan találatok és friss járműóra',()=>{
+  let visits=0;
+  const rows=new Proxy([{...entry,km:76000,date:'2025-01-11'},generalEntry],
+    {get(target,key){if(key===Symbol.iterator) visits++;return target[key];}});
+  const g=validateGarage({...initial(),entries:rows},today);
+  const history=historyIndex(rows);
+  const index=journalIndex(g,today,history);
+  const selection={tab:'entry',topic:'',planId:'',filter:'all',query:'jarmu'};
+  const matches=index.search(selection);
+  assert.deepEqual(matches.map(rowId),['start']);
+  assert.deepEqual(journalFocus(g,index,'car'),{tab:'topic',vehicleId:'car',filter:'all'});
+  assert.deepEqual(journalFocus(g,index,'oil'),{tab:'plan',vehicleId:'car',filter:'all'});
+  assert.deepEqual(journalFocus(g,index,'start'),{tab:'entry',vehicleId:'car',filter:'all'});
+  visits=0;
+  const next=saveVehicle(g,{...car,km:86000},today);
+  const view=overview(next,today);
+  assert.equal(view.attention.find(e=>e.id==='oil').status,'due');
+  const changed=journalIndex(next,today,history);
+  assert.equal(changed.search(selection),matches);
+  assert.equal(changed.vehicles.get('car').km,86000);
+  assert.equal(changed.dues.get('oil').kmLeft,0);
+  const notices=journalNotices(next,today,budapestTime(today,'11:00'),budapestTime,[],[],[]);
+  assert.equal(notices.active.find(e=>e.plan.id==='oil'),changed.dues.get('oil'));
+  assert.equal(visits,0,'az értesítés, Otthon és előzmények sem járják be újra a naplót');
+  assert.equal(view.months.get('2025-01')[0].title,'Tesztjármű · Csere');
+  assert.equal(visits,1,'havi csoportok csak a naptárban');
+  const later=saveVehicle(next,{...car,km:86001},today);
+  assert.equal(overview(later,today).months.get('2025-01'),view.months.get('2025-01'));
+  assert.equal(visits,1,'tiszta óraállás-változás után a korábbi hónapok megmaradnak');
+  const renamed=saveVehicle(later,{...car,name:'Cseretéma',km:86001},today);
+  assert.equal(overview(renamed,today).months.get('2025-01')[0].title,'Cseretéma · Csere');
+  assert.equal(journalIndex(renamed,today,history).search(selection).length,0);
+  const updated=savePlan(renamed,{...plan,title:'Új művelet'});
+  assert.deepEqual(journalIndex(updated,today,history).search({...selection,query:'uj muvelet'}).map(rowId),['start']);
+  assert.equal(due(updated,'filter','2024-02-28').status,'soon');
+  assert.equal(due(updated,'filter','2024-02-29').status,'due');
+  const removed=removeEntry(updated,'start');
+  assert.equal(journalIndex(removed,today,history).search({...selection,query:'uj muvelet'}).length,0);
+  assert.equal(overview(removed,today).months.has('2025-01'),false);
+  assert.equal(due(removed,'oil').status,'unknown');
+});
+
 test('Napló – tisztán kilométeres előzmény, pontos figyelmeztetési határ és ismétlődés', () => {
   const g = initial();
   assert.equal(kmText(85000), '85 000 km');
@@ -198,6 +243,19 @@ test('Napló – általános esemény, hónapvége, szökőév, évforduló és 
   assert.throws(() => savePlan(base, {...calendarPlan,everyMonths:undefined}));
   assert.throws(() => saveVehicle(base, {...general,km:100},today));
   assert.throws(() => saveVehicle(base, {...general,kind:'vehicle',km:100,asOf:today},today));
+});
+
+test('Napló – ciklus törlésekor a rejtett korábbi alkalom nem teljesíti az új egyszeri tervet',()=>{
+  for (const [repeat,history,goal] of [[calendarPlan,generalEntry,{firstDue:'2027-01-30'}],[plan,entry,{firstKm:97000}]]) {
+    const once={...repeat,...goal,everyKm:undefined,everyMonths:undefined};
+    assert.equal(initialPlanEntry(repeat,true,()=>history),history);
+    assert.equal(initialPlanEntry(once,true,()=>assert.fail('rejtett mezők')),undefined);
+    const pending=savePlan(initial(),once);
+    assert.equal(due(pending,once.id).status,'ok');
+    assert.equal(due(saveEntry(pending,history,today),once.id),undefined);
+    const existing=saveEntry(initial(),history,today);
+    assert.throws(()=>savePlan(existing,once),/archiváld/);
+  }
 });
 
 test('Napló – egyszeri távoli tervek, első alkalom után csak az ismétlődés marad', () => {

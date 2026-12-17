@@ -432,6 +432,88 @@ function journalFixture(extra={}, vehicle={}) {
   return {...f,garage,car,plan};
 }
 
+test('Napló: 09:01-kor még várakozó jelzés átnevezése és diszkrét cseréje pontosan egyszer',async()=>{
+  for (const stage of ['due','soon']) for (const edit of [{title:'Új név'},{discreet:true}]) {
+    const {service,sync,plan}=journalFixture({firstDue:stage==='due'?'2027-12-01':'2027-12-08'});
+    const receipt=()=>service.journalReceipts.find(row=>row.key.endsWith(':'+stage));
+    await sync();
+    const id=service.scheduled[0].identifier;
+    const writes=service.writes;
+    assert.equal(receipt().state,'scheduled');
+    service.now=budapestTime('2027-12-01','09:01');
+    assert.match((await sync()).journalStatus.get('p').delivery,/Kézbesítésre vár/);
+    assert.equal(receipt().state,'pending');
+    assert.equal(service.writes,writes);
+    Object.assign(plan,edit);
+    await sync();
+    assert.equal(receipt().state,'submitted');
+    assert.ok(!service.scheduled.some(row=>row.identifier===id));
+    assert.equal(service.presented.length,1);
+    assert.equal(service.presented[0].identifier,id);
+    if (edit.discreet) assert.doesNotMatch(JSON.stringify(service.presented),/Szerviz|Tesztjármű|km|2027/);
+    else assert.match(service.presented[0].title,/Új név/);
+    const after=service.writes;
+    service.journalReceipts=JSON.parse(JSON.stringify(service.journalReceipts));
+    assert.match((await sync()).journalStatus.get('p').delivery,/Megjelenítve/);
+    assert.equal(receipt().state,'presented');
+    assert.equal(service.presented.length,1);
+    service.presented=[];
+    await sync();
+    assert.equal(service.writes,after);
+  }
+});
+
+test('Napló: átfedő állapotnál a látható példány marad meg, a hiányzó régi nyugta nem igazol kézbesítést',async()=>{
+  for (const shown of [false,true]) {
+    const {sync,service}=journalFixture({firstDue:'2027-12-01'});
+    await sync();
+    service.journalReceipts=service.journalReceipts.map(({key,at})=>({key,at}));
+    if (shown) service.presented=service.scheduled.slice();
+    else service.scheduled=[];
+    service.now+=120000;
+    await sync();await sync();
+    assert.equal(service.journalReceipts[0].state,shown?'presented':'unknown');
+    assert.equal(service.scheduled.length,0);
+    assert.equal(service.presented.length,Number(shown));
+    assert.equal(service.writes,1);
+  }
+});
+
+test('Napló: a 09:01-es jelzés biztonságosan újrapróbálható tár- és kézbesítési hiba után',async()=>{
+  const {sync,service,plan}=journalFixture({firstDue:'2027-12-01'});
+  await sync();
+  service.now+=120000;
+  plan.discreet=true;
+  const persist=service.persistJournal;
+  service.persistJournal=async()=>{throw Error('Nem írható');};
+  assert.equal((await sync()).warning,true);
+  assert.equal(service.scheduled.length,1);
+  service.persistJournal=persist;
+  service.fail=()=>true;
+  assert.equal((await sync()).warning,true);
+  assert.equal(service.scheduled.length,0);
+  assert.equal(service.presented.length,0);
+  assert.equal(service.journalReceipts[0].state,'replacing');
+  service.fail=undefined;
+  await sync();await sync();
+  assert.equal(service.presented.length,1);
+  assert.equal(service.writes,2);
+  assert.equal(service.journalReceipts[0].state,'presented');
+});
+
+test('Napló: törlés közben ténylegesen kézbesített jelzés mellé nem küld másodikat',async()=>{
+  const {sync,service,plan}=journalFixture({firstDue:'2027-12-01'});
+  await sync();
+  service.now+=120000;
+  plan.title='Új név';
+  service.cancel=async()=>{service.presented=service.scheduled;service.scheduled=[];};
+  await sync();
+  assert.equal(service.presented.length,1);
+  assert.equal(service.journalReceipts[0].state,'presented');
+  await sync();await sync();
+  assert.equal(service.writes,1);
+});
+
 test('Napló: a megerősített 98 000 → 88 000 km javítás mindkét dátumot visszaépíti, ismétlés nélkül',async()=>{
   const {saveVehicle}=require('../src/garage/model');
   const {service,sync,home,car}=journalFixture({firstDue:'2027-01-30',firstKm:90000},{km:88000,asOf:'2027-01-01'});

@@ -54,7 +54,7 @@ function indicators(home: Home, today: string) {
 const blankJournal = emptyGarage();
 
 export function HomeShortcut({home,today,open}: {home:Home;today:string;open:()=>void}) {
-  const {overdue,soon,out,low,needed,ordered,urgent} = useMemo(() => indicators(home,today), [home,today]);
+  const {overdue,soon,out,low,needed,ordered,urgent} = useMemo(() => indicators(home,today), [home.stock,home.documents,today]);
   const summary = [overdue && (overdue+' lejárt'), soon && (soon+' közelgő'), out && (out+' elfogyott'),
     low && (low+' kevés'), needed && (needed+' beszerzendő'), ordered && (ordered+' megrendelve')].filter(Boolean).join(' · ');
   return <Pressable onPress={open} accessibilityRole="button" style={[styles.tile, s.row, styles.shortcut]}>
@@ -136,9 +136,10 @@ export default function HomeScreen({active,calendar,initial,ledger,today,back,op
     else back();
   };
   const {width,fontScale} = useWindowDimensions();
-  const stats = useMemo(()=>indicators(home,today), [home,today]);
+  const stats = useMemo(()=>indicators(home,today), [home.stock,home.documents,today]);
   const journal = home.garage ?? blankJournal;
-  const reminders = useMemo(()=>serviceDues(journal,today).filter(d=>d.status==='due'||d.status==='soon'),[journal,today]);
+  const dashboard=active && page==='dashboard';
+  const reminders = useMemo(()=>dashboard ? serviceDues(journal,today).filter(d=>d.status==='due'||d.status==='soon') : [],[dashboard,journal,today]);
   const activeItems = useMemo(()=>home.stock.items.filter(i=>!i.archived),[home.stock.items]);
   useEffect(()=>{
     if (!active) return;

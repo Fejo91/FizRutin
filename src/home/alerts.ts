@@ -4,7 +4,7 @@ import { stockAlerts } from './stockModel';
 import { dayKey } from './types';
 import { compareJobs, taskPrefix, taskChannel, scheduleLimit } from '../notifications/taskNotices';
 import type { taskNotices } from '../notifications/taskNotices';
-import { journalChannel, journalNotices, journalThreshold, type JournalReceipt } from '../garage/notices';
+import { deliveryLabels, journalChannel, journalNotices, journalThreshold, type JournalReceipt } from '../garage/notices';
 
 type Destination = { page: 'requests' | 'deadlines' | 'journal'; focusId?: string; filter?: string };
 export function homeNotificationTarget(data?: Record<string, unknown>): Destination | null {
@@ -90,13 +90,14 @@ export type Snapshot = {
 export type AlertDriver = {
   snapshot: () => Promise<Snapshot>;
   verify: () => Promise<Observed[]>;
+  verifyPresented?: () => Promise<Observed[]>;
   cancel: (identifier: string) => Promise<void>;
   dismiss: (identifier: string) => Promise<void>;
   schedule: (notice: Notice) => Promise<void>;
   persist: (receipts: StockReceipt[]) => Promise<void>;
   persistJournal: (receipts: JournalReceipt[]) => Promise<void>;
 };
-export type DeadlineAlertStatus = {next?: string; error?: string};
+export type DeadlineAlertStatus = {next?: string; error?: string; delivery?: string};
 export type AlertStatus = {
   status: string;
   warning: boolean;
@@ -270,7 +271,9 @@ const clockFormat = new Intl.DateTimeFormat('hu-HU', {
 export async function syncAlerts(
   home: Home, driver: AlertDriver, taskPlan?: TaskPlan, clock = Date.now, current = () => true,
 ): Promise<AlertStatus> {
-  const snapshot = await driver.snapshot();
+  // A két lista ugyanahhoz az induló pillanatképhez tartozzon akkor is,
+  // ha az adapter a műveletek közben frissíti a saját állapotát.
+  const snapshot = {...await driver.snapshot()};
   const now = clock();
   const {queue, expected, seen, instant, current: low, rolling, tasks, journal} = candidates(home, now, snapshot, taskPlan);
   const ready = snapshot.access === 'ready';
@@ -292,11 +295,14 @@ export async function syncAlerts(
   // bejegyzéseit sosem töröljük. Az Android által ma késleltetett, még
   // sorban álló jelzést sem ütemezzük újra.
   const limit = snapshot.limit ?? scheduleLimit;
+  const delayed=new Map(journal.waiting.map(row=>[row.notice.identifier,row]));
   let reserved = 0;
   const retain = new Map<string,string>();
   for (const actual of snapshot.scheduled) {
     if (!managed(actual)) { reserved++; continue; }
     const wanted = lookup(actual);
+    if (wanted?.data.kind==='home-journal' && typeof wanted.trigger==='number' && wanted.trigger<=now &&
+        !delayed.has(actual.identifier)) continue; // Már látható, az esetleges második példány törlendő.
     if (!wanted || !enabled(wanted) || !same(actual, wanted)) continue;
     if (!retain.has(wanted.identifier) || wanted.identifier === actual.identifier) {
       retain.set(wanted.identifier, actual.identifier);
@@ -327,10 +333,25 @@ export async function syncAlerts(
   }
   let changed = false;
   let occupied = snapshot.scheduled.length;
+  const replaceDelayed=journal.waiting.filter(({notice})=>journalReady && !retain.has(notice.identifier));
+  // Az Android sorában váró, már lejárt riasztás új dátumos ütemezése
+  // elvész. Csak bizonyítottan elavult tartalom miatt váltunk azonnalira.
+  // A csere szándékát még a régi törlése előtt naplózzuk.
+  let canReplace=!snapshot.journalUnreadable;
+  if (canReplace && replaceDelayed.length && current()) {
+    const intent=new Map(snapshot.journalReceipts?.map(row=>[row.key,row]));
+    for (const {key,at} of replaceDelayed) intent.set(key,{key,at,state:'replacing'});
+    canReplace=await attempt('journal-replacement',()=>driver.persistJournal([...intent.values()]));
+    if (canReplace) for (const row of replaceDelayed) journal.receipts.set(row.key,intent.get(row.key)!);
+  }
   for (const actual of snapshot.scheduled) {
     if (!current()) break;
     if (!managed(actual)) continue;
     const wanted = lookup(actual);
+    if (delayed.has(actual.identifier) && journalReady && !canReplace) {
+      problem(actual,'A várakozó jelzést nem sikerült frissíteni.');
+      continue;
+    }
     const pending = wanted && typeof wanted.trigger === 'number' && wanted.trigger <= now;
     if (wanted && retain.get(wanted.identifier) === actual.identifier && (pending || keys.has(wanted.identifier))) {
       continue;
@@ -357,15 +378,19 @@ export async function syncAlerts(
   }
   const summary = journal.instant;
   if (journalReady && summary && !snapshot.journalUnreadable && current()) {
-    const fresh = journal.alerts.filter(row=>!journal.sent.has(row.key));
-    if (fresh.length) {
-      const visible = snapshot.presented.some(n => n.identifier === summary.identifier && same(n,summary));
-      if (visible || await attempt(summary.identifier, () => driver.schedule(summary))) {
-        for (const row of fresh) {
-          journal.sent.set(row.key,now);
-          const threshold=journalThreshold(row);
-          if (threshold!==undefined) journal.thresholds.set(row.key,threshold);
-        }
+    const fresh = journal.alerts.filter(row=>!journal.receipts.has(row.key));
+    const visible = snapshot.presented.some(n => n.identifier === summary.identifier && same(n,summary));
+    if (visible) {
+      for (const row of journal.alerts) {
+        const old=journal.receipts.get(row.key);
+        journal.receipts.set(row.key,{key:row.key,at:old?.at??now,state:'presented',
+          kmThreshold:old?.kmThreshold??journalThreshold(row)});
+      }
+    } else if (fresh.length) {
+      if (await attempt(summary.identifier, () => driver.schedule(summary))) {
+        for (const row of fresh) journal.receipts.set(row.key,{
+          key:row.key,at:now,state:'submitted',kmThreshold:journalThreshold(row),
+        });
       } else {
         for (const row of fresh) journalStatus.set(row.due.plan.id,{error:'Nem sikerült elküldeni az emlékeztetőt.'});
       }
@@ -391,6 +416,23 @@ export async function syncAlerts(
   // állapotnál az induló pillanatkép már elegendő.
   const confirmed = changed ? await driver.verify() : snapshot.scheduled;
   const actualById = new Map(confirmed.map(n => [n.identifier,n]));
+  if (canReplace && replaceDelayed.length && current()) {
+    // A lekérés és a törlés között az Android akár kézbesíthette már.
+    const visible=await (driver.verifyPresented?.() ?? driver.snapshot().then(s=>s.presented));
+    for (const {notice,key,at} of replaceDelayed) {
+      if (!current()) break;
+      const id=notice.identifier;
+      if (visible.some(n=>n.identifier===id && (n.trigger===at || n.trigger===null))) {
+        journal.receipts.set(key,{key,at,state:'presented'});
+      } else if (failures.has(id)) {
+        problem(notice,'A korábbi jelzés törlését nem lehetett ellenőrizni.');
+      } else if (!actualById.has(id)) {
+        const sent=await attempt(id,()=>driver.schedule({...notice,trigger:null}));
+        journal.receipts.set(key,{key,at,state:sent?'submitted':'replacing'});
+        if (!sent) problem(notice,'A függőben lévő jelzés cseréje nem sikerült. Próbáld újra.');
+      }
+    }
+  }
   for (const key of stale) {
     const actual = actualById.get(key);
     if (!actual) continue;
@@ -427,10 +469,7 @@ export async function syncAlerts(
     }
     count++;
     for (const r of acknowledge ?? []) seen.set(r.cycle, at);
-    if (journalKey) {
-      journal.sent.set(journalKey, at);
-      journal.thresholds.delete(journalKey);
-    }
+    if (journalKey) journal.receipts.set(journalKey,{key:journalKey,at,state:'scheduled'});
     if (notice.data.kind === 'home-deadline' || notice.data.kind === 'home-journal') {
       const statuses = notice.data.kind === 'home-journal' ? journalStatus : deadlineStatus;
       const id = notice.data.focusId!;
@@ -443,10 +482,7 @@ export async function syncAlerts(
   }
   if (!current()) {
     for (const row of snapshot.receipts) if (!seen.has(row.cycle)) seen.set(row.cycle, row.at);
-    for (const row of snapshot.journalReceipts ?? []) if (!journal.sent.has(row.key)) {
-      journal.sent.set(row.key,row.at);
-      if (row.kmThreshold!==undefined) journal.thresholds.set(row.key,row.kmThreshold);
-    }
+    for (const row of snapshot.journalReceipts ?? []) if (!journal.receipts.has(row.key)) journal.receipts.set(row.key,row);
   }
   const receipts = Array.from(seen, ([cycle, at]) => ({cycle, at}));
   if (!snapshot.receiptsUnavailable && (receipts.length !== snapshot.receipts.length || receipts.some((row, i) =>
@@ -454,9 +490,21 @@ export async function syncAlerts(
     await attempt('receipts', () => driver.persist(receipts));
   }
   const previous = snapshot.journalReceipts ?? [];
-  if (!snapshot.journalUnreadable && (previous.length !== journal.sent.size ||
-    previous.some(row=>journal.sent.get(row.key)!==row.at || journal.thresholds.get(row.key)!==row.kmThreshold))) {
-    const rows = Array.from(journal.sent, ([key, at]) => ({key,at,kmThreshold:journal.thresholds.get(key)}));
+  for (const {key,state} of journal.receipts.values()) {
+    if (!state || state==='scheduled' || !journal.cycles.has(key)) continue;
+    const id=key.split(':',1)[0];
+    const status=journalStatus.get(id);
+    if (!status?.delivery || key.endsWith(':due')) {
+      const step=key.endsWith(':due')?'Esedékesség':'Előjelzés';
+      journalStatus.set(id,{...status,delivery:step+' · '+deliveryLabels[state]});
+    }
+  }
+  if (!snapshot.journalUnreadable && (previous.length !== journal.receipts.size ||
+    previous.some(row=>{
+      const next=journal.receipts.get(row.key);
+      return next?.at!==row.at || next.state!==row.state || next.kmThreshold!==row.kmThreshold;
+    }))) {
+    const rows = [...journal.receipts.values()];
     if (!await attempt('journal-receipts', () => driver.persistJournal(rows))) {
       for (const d of journal.active) {
         const id = d.plan.id;

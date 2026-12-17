@@ -2,12 +2,12 @@ import React, { useMemo, useRef, useState } from 'react';
 import { FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { MaterialCommunityIcons as Icon } from '@expo/vector-icons';
 import { Button, color, Selector, s } from '../home/DeadlineControls';
+import type { DeadlineAlertStatus as Status } from '../home/alerts';
 import { money } from '../home/types';
 import { JournalEditor, subject, type JournalForm, type Saved } from './JournalEditors';
-import { historyIndex, journalIndex, rowId, type Filter, type Row, type Tab, type ViewState } from './search';
+import { historyIndex, journalFocus, journalIndex, rowId, type Filter, type Row, type Tab, type ViewState } from './search';
 import { kmText, type Garage, type ServiceDue, type ServiceEntry, type ServicePlan, type Vehicle } from './model';
 
-type Status = {next?:string;error?:string};
 type Props = {
   garage:Garage; today:string; focusId?:string;
   backRef?:React.RefObject<(() => boolean)|undefined>;
@@ -47,7 +47,8 @@ function Notice({due,status}:{due:ServiceDue;status?:Status}) {
     <Text style={s.label}>{plan.discreet?'Diszkrét értesítés':'Értesítés'}</Text>
     {due.dueKm!==undefined && <Text style={s.meta}>Óraállás frissítésekor · {plan.warnKm?kmText(plan.warnKm)+'-rel előtte':'a cél elérésekor'}</Text>}
     {due.dueDate && <Text style={s.meta}>{plan.warnDays?plan.warnDays+' nappal előtte':'Az esedékesség napján'}
-      {' · '}{status?.next?'Ütemezve: '+status.next:'Nincs igazolt jövőbeli értesítés.'}</Text>}
+      {status?.next?' · Ütemezve: '+status.next:status?.delivery?'':' · Nincs igazolt jövőbeli értesítés.'}</Text>}
+    {!!status?.delivery && <Text style={s.meta}>{status.delivery}</Text>}
     {!!status?.error && <Text style={[s.meta,{color:color.warning}]}>{status.error}</Text>}
   </View>;
 }
@@ -73,14 +74,7 @@ function Title({title,subtitle,expanded,toggle,icon}:{
 export default function JournalScreen({garage,today,focusId,apply,calendar,statuses,backRef}:Props) {
   const history=useMemo(()=>historyIndex(garage.entries),[garage.entries]);
   const index=useMemo(()=>journalIndex(garage,today,history),[garage,today,history]);
-  const [start]=useState(()=>{
-    const p=focusId ? index.plans.get(focusId) : undefined;
-    const entry=focusId ? garage.entries.find(e=>e.id===focusId) : undefined;
-    const vehicleId=entry?.vehicleId ?? p?.vehicleId;
-    const archived=p && (p.archived || index.vehicles.get(p.vehicleId)?.archived);
-    return {tab:(entry?'entry':p || index.dues.size?'plan':garage.entries.length?'entry':'topic') as Tab,
-      vehicleId,filter:(archived?'archive':p && !index.dues.has(p.id)?'completed':'all') as Filter};
-  });
+  const [start]=useState(()=>journalFocus(garage,index,focusId));
   const [tab,setTab]=useState<Tab>(start.tab);
   const [topic,setTopic]=useState(start.vehicleId ?? '');
   const [planId,setPlanId]=useState('');
@@ -163,7 +157,7 @@ export default function JournalScreen({garage,today,focusId,apply,calendar,statu
     </View>;
   }
   function render({item}:{item:Row}) {
-    const {vehicle:v}=item;
+    const v=item.kind==='entry' ? index.vehicles.get(item.entry.vehicleId)! : item.vehicle;
     const key=rowId(item);
     const open=expanded===key;
     const toggle=()=>setExpanded(open?undefined:key);

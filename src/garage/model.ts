@@ -217,6 +217,12 @@ export function validateGarage(value: unknown, today = dayKey()): Garage {
     }
   }
   for (const [id, rows] of byVehicle) checkOdometer(vehicles.get(id)!, rows);
+  if (verified.has(garage)) {
+    // Explicit újraellenőrzéskor (pl. import) nem hagyatkozunk az
+    // esetleg újratöltött pillanatkép korábbi számításaira.
+    dueCache.delete(garage);
+    factCache.delete(garage.entries);
+  }
   verified.set(garage,today);
   return garage;
 }
@@ -272,10 +278,19 @@ export function saveVehicle(g: Garage, vehicle: Vehicle, today = dayKey(), corre
 export function savePlan(g: Garage, plan: ServicePlan): Garage {
   const old = g.plans.find(p => p.id === plan.id);
   check(!old || old.vehicleId === plan.vehicleId, 'A terv nem helyezhető át másik naplóba.');
+  check(!old || (!old.everyKm && !old.everyMonths) || plan.everyKm || plan.everyMonths ||
+    !g.entries.some(e=>e.planId===plan.id),
+    'A már elvégzett ismétlődő tervet archiváld, az egyszeri jövőbeli célt új tervként add meg.');
   const vehicle = g.vehicles.find(v => v.id === plan.vehicleId);
   check(vehicle && !vehicle.archived, 'A tervhez aktív napló szükséges.');
   const today=dayKey();
   return transition(g,validateGarage({...g, plans:replace(g.plans,plan)},today),today);
+}
+
+// Üresre törölt ciklusnál a korábban bekapcsolt előzmény nem számít
+// teljesítésnek. A rejtett űrlap tartalmát se validáljuk ilyenkor.
+export function initialPlanEntry(plan:ServicePlan, withLast:boolean, create:()=>ServiceEntry) {
+  return withLast && (plan.everyMonths || plan.everyKm) ? create() : undefined;
 }
 
 export function canCorrectReading(vehicle:Vehicle,old:ServiceEntry,entry:ServiceEntry):boolean {
@@ -338,28 +353,54 @@ function plusMonths(date: string, count: number): string {
   return new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
 }
 
-function newer(entry: ServiceEntry, last: ServiceEntry, plan: ServicePlan) {
-  if (plan.everyKm && entry.km !== last.km) return entry.km! > last.km!;
+function newer(entry: ServiceEntry, last: ServiceEntry, byKm: boolean) {
+  if (byKm && entry.km !== last.km) return (entry.km??-1) > (last.km??-1);
   if (entry.date !== last.date) return entry.date > last.date;
   return (entry.km ?? -1) > (last.km ?? -1);
 }
 
-export function serviceDues(g: Garage, today: string): ServiceDue[] {
-  const vehicles = new Map(g.vehicles.map(v => [v.id, v]));
-  const plans = new Map(g.plans.map(p => [p.id, p]));
-  const latest = new Map<string, ServiceEntry>();
-  for (const entry of g.entries) {
+// A bejegyzések listája csak bejegyzésváltozáskor cserélődik. A kétféle
+// sorrendet egyszerre indexeljük: a terv típusváltásakor sem marad elavult
+// az utolsó elvégzés, ha valamelyik km-előzmény dátum nélküli volt.
+function collectFacts(entries: ServiceEntry[]) {
+  const entryCounts=new Map<string,number>(), historyCounts=new Map<string,number>();
+  const byKm=new Map<string,ServiceEntry>(), byDate=new Map<string,ServiceEntry>();
+  for (const entry of entries) {
+    entryCounts.set(entry.vehicleId,(entryCounts.get(entry.vehicleId)??0)+1);
     if (!entry.planId) continue;
-    const plan = plans.get(entry.planId);
-    if (!plan) continue;
-    const last = latest.get(plan.id);
-    if (!last || newer(entry, last, plan)) latest.set(plan.id, entry);
+    const id=entry.planId;
+    historyCounts.set(id,(historyCounts.get(id)??0)+1);
+    const km=byKm.get(id), date=byDate.get(id);
+    if (!km || newer(entry,km,true)) byKm.set(id,entry);
+    if (!date || newer(entry,date,false)) byDate.set(id,entry);
   }
+  return {entryCounts,historyCounts,byKm,byDate,length:entries.length};
+}
+
+const factCache=new WeakMap<ServiceEntry[], ReturnType<typeof collectFacts>>();
+const dueCache=new WeakMap<Garage,{today:string;rows:ServiceDue[]}>();
+
+export function entryFacts(entries:ServiceEntry[]) {
+  const cached=factCache.get(entries);
+  if (cached?.length===entries.length) return cached;
+  const facts=collectFacts(entries);
+  factCache.set(entries,facts);
+  return facts;
+}
+
+export function serviceDues(g: Garage, today: string): ServiceDue[] {
+  // Csak a validált, változatlan modellre érvényes. Szerkesztés, napváltás,
+  // visszavonás vagy újraolvasás automatikusan a megfelelő képet adja.
+  const cached=dueCache.get(g);
+  if (cached?.today===today) return cached.rows;
+  const vehicles = new Map(g.vehicles.map(v => [v.id, v]));
+  const stable=verified.has(g);
+  const facts=stable ? entryFacts(g.entries) : collectFacts(g.entries);
   const result: ServiceDue[] = [];
   for (const plan of g.plans) {
     const vehicle = vehicles.get(plan.vehicleId);
     if (plan.archived || !vehicle || vehicle.archived) continue;
-    const last = latest.get(plan.id);
+    const last = (plan.everyKm ? facts.byKm : facts.byDate).get(plan.id);
     if (last && !plan.everyKm && !plan.everyMonths) continue;
     const dueKm = !last ? plan.firstKm : plan.everyKm ? last.km! + plan.everyKm : undefined;
     const dueDate = !last ? plan.firstDue : plan.everyMonths ? plusMonths(last.date, plan.everyMonths) : undefined;
@@ -371,5 +412,6 @@ export function serviceDues(g: Garage, today: string): ServiceDue[] {
     const status = dueKm === undefined && dueDate === undefined ? 'unknown' : due ? 'due' : soon ? 'soon' : 'ok';
     result.push({ plan, vehicle, last, dueKm, dueDate, kmLeft, daysLeft, status });
   }
+  if (stable) dueCache.set(g,{today,rows:result});
   return result;
 }
