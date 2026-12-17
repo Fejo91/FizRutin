@@ -7,11 +7,12 @@ import { File as DeviceFile, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Notifications from 'expo-notifications';
-import { createStorage } from './src/home/storage';
+import { createStorage, UncertainWrite } from './src/home/storage';
+import { createStorageSession } from './src/home/storageSession';
 import { alreadyBackedUp, beforeRestoreKey, confirmExternalCopy, externalKey, fingerprintKey, needsExternalCopy } from './src/home/backupPolicy';
 import { BACKUP_WARNING_BYTES, MAX_BACKUP_BYTES, checkBackupSize, formatBackupSize, queueBackup, readBackupJSON, streamBackup } from './src/home/backupStream';
 import { prepareRecovery, readBackupFile, readRecovery, writeBackupFile } from './src/home/backupFiles';
-import { createLedgerStorage, readLedgerStorage, keys as ledgerKeys } from './src/home/persistLedger';
+import { readLedgerStorage, keys as ledgerKeys } from './src/home/persistLedger';
 import { changeJournal } from './src/garage/accounting';
 import type { Garage } from './src/garage/model';
 import { overview as journalOverview } from './src/garage/overview';
@@ -158,8 +159,6 @@ type ShoppingNotificationAvailability =
   | 'unsupported';
 
 const appStorage = createStorage(AsyncStorage);
-const { multiSet: persistImportTransaction, recoverPendingImportTransaction } = appStorage;
-const ledgerStorage = createLedgerStorage(persistImportTransaction,appStorage.replaceDamaged);
 
 const Tab = createBottomTabNavigator();
 const STORAGE_KEY = '@fizrutin/tasks';
@@ -220,7 +219,6 @@ const monthFromLabels = [
 
 let shoppingNotificationSyncQueue: Promise<void> = Promise.resolve();
 let shoppingNotificationRevision = 0;
-let appStorageWriteQueue: Promise<void> = Promise.resolve();
 let cachedBudapestDateFormatter: Intl.DateTimeFormat | undefined;
 let cachedHungarianNumberFormatter: Intl.NumberFormat | undefined;
 
@@ -237,14 +235,6 @@ function getBudapestDateFormatter() {
 function getHungarianNumberFormatter() {
   cachedHungarianNumberFormatter ??= new Intl.NumberFormat('hu-HU');
   return cachedHungarianNumberFormatter;
-}
-
-function queueAppStorageWrite(operation: () => Promise<void>) {
-  const queued = appStorageWriteQueue
-    .catch(() => undefined)
-    .then(operation);
-  appStorageWriteQueue = queued.catch(() => undefined);
-  return queued;
 }
 
 function queueShoppingNotificationSync(items: ShoppingItem[], active: boolean) {
@@ -606,7 +596,8 @@ const TabContent = React.memo(({children}:React.PropsWithChildren<{active:boolea
 
 const notificationRules = {getOccurrenceRevealDate, isAnnualTaskPaidForYear, formatAmount};
 
-function App() {
+function App({restart}: {restart:()=>void}) {
+  const [{ledgerStorage,queueAppStorageWrite,ready}]=useState(()=>createStorageSession(appStorage,restart));
   const { width: viewportWidth, fontScale } = useWindowDimensions();
   const compactWidth=viewportWidth/Math.max(1,fontScale)<310;
   const calendarColumnWidth = Math.max(240, Math.min(400, viewportWidth - 68));
@@ -998,8 +989,9 @@ function App() {
       settings: false,
       shopping: false,
     };
+    let outcome;
     try {
-      await queueAppStorageWrite(recoverPendingImportTransaction);
+      outcome=await appStorage.recoverPendingImportTransaction();
       setRecoveryAvailable(await appStorage.hasItem(beforeRestoreKey));
     } catch (err) {
       console.warn('Félbemaradt import helyreállítási hibája', err);
@@ -1010,6 +1002,12 @@ function App() {
     }
     await Promise.all([loadTasks(), loadSettings(), loadLedger()]);
     setLoading(false);
+    if (outcome && Object.values(storageLoadSucceededRef.current).every(Boolean)) {
+      const action=outcome.isImport ? 'Az import' : 'Az írás';
+      showMessage('Ellenőrzés kész',action+(outcome.outcome==='applied'
+        ? ' megtörtént. A visszaellenőrzött új adatok töltődtek be.'
+        : ' nem történt meg. Az előző adatok töltődtek be.'));
+    }
   }, [loadTasks, loadSettings, loadLedger]);
 
   const fixStoredYear=async()=>{
@@ -1026,7 +1024,7 @@ function App() {
       });
       await loadAllData();
     } catch (error) {
-      showMessage('Sikertelen javítás',backupError(error));
+      showMessage(error instanceof UncertainWrite?'A javítást ellenőrizzük':'Sikertelen javítás',backupError(error));
     } finally { importing.current=false; setLoading(false); }
   };
 
@@ -1153,7 +1151,7 @@ function App() {
         if (stale) return null;
         const uris = getAutomaticBackupUris();
         if (!uris) return null;
-        await appStorageWriteQueue;
+        await ready();
         const [signature,last,info] = await Promise.all([
           appStorage.fingerprint([STORAGE_KEY,SETTINGS_STORAGE_KEY,...Object.values(ledgerKeys)]),
           AsyncStorage.getItem(fingerprintKey), FileSystem.getInfoAsync(uris.current),
@@ -2432,7 +2430,7 @@ function App() {
       if (storageLoadErrors.length === 0) {
         const originalSettings = {visibilityModeAfterPaid, showBackgroundSectionExpanded:false, statisticsBasis, shoppingActive, paymentSummaryEnabled};
         extra.push(await queueBackup(async ()=>{
-          await appStorageWriteQueue;
+          await ready();
           return prepareRecovery(createBackupPayload(tasks,expenses,shoppingItems,originalSettings,ledger.home),
             value=>parseBackup(value,originalSettings,ledger),Platform.OS==='web'?undefined:{
               previous:await appStorage.getItem(beforeRestoreKey),files:recoveryFile,free:Paths.availableDiskSpace,
@@ -2440,7 +2438,7 @@ function App() {
         }));
       }
       const nextLedger = {home: importedHome, expenses: nextExpenses, shopping: nextShoppingList};
-      await queueAppStorageWrite(() => ledgerStorage.write(nextLedger, nextShoppingActive, [
+      const result=await queueAppStorageWrite(() => ledgerStorage.write(nextLedger, nextShoppingActive, [
         ...extra,
         [STORAGE_KEY, JSON.stringify(localTasks)],
         [SETTINGS_STORAGE_KEY, JSON.stringify(persistedSettings)],
@@ -2453,6 +2451,9 @@ function App() {
         shopping: true,
       };
       setStorageLoadErrors([]);
+      setStorageWriteErrors([]);
+      setLoadReasons([]);
+      setYearFix(undefined);
       setRecoveryAvailable(extra.length > 0);
       setRequestFilter(undefined);
       setReceiptChoice(null);
@@ -2463,9 +2464,11 @@ function App() {
       setVisibilityModeAfterPaid(settings.visibilityModeAfterPaid);
       setShowBackgroundSectionExpanded(false);
       setStatisticsBasis(settings.statisticsBasis === 'coveragePeriod' ? 'coveragePeriod' : 'dueDate');
+      shoppingActiveRef.current=nextShoppingActive;
       setShoppingActive(nextShoppingActive);
       setPaymentSummaryEnabled(settings.paymentSummaryEnabled ?? true);
       replaceLedger(nextLedger);
+      editingSnapshot.current=null;
       setShoppingSelectionMode(false);
       setSelectedShoppingIds(new Set());
       setEditingShoppingItemId(null);
@@ -2496,6 +2499,7 @@ function App() {
       setExpandedGroups((current) => new Set(
         Array.from(current).filter((key) => !key.startsWith('shopping:'))
       ));
+      return result;
     } finally { importing.current=false; setLoading(false); }
   }, [expenses, replaceLedger, resetExpenseForm, resetTaskForm, shoppingActive, shoppingItems, tasks,ledger,
     storageLoadErrors.length,visibilityModeAfterPaid,statisticsBasis,paymentSummaryEnabled]);
@@ -2523,13 +2527,17 @@ function App() {
     }
     const run = async () => {
       try {
-        await applyImportedBackup(backup);
+        const result=await applyImportedBackup(backup);
         options?.onImported?.();
-        showMessage('Siker', 'A biztonsági mentés visszaállt.');
+        showMessage('Siker', result==='verified'
+          ? 'Az import megtörtént. A tárhely hibát jelzett, de az új indexet és az adatokat sikeresen visszaellenőriztük.'
+          : 'A biztonsági mentés visszaállt.');
         return true;
       } catch (err) {
         console.warn('Import alkalmazási hiba', err);
-        showMessage('Nem történt import', backupError(err, 'Nem sikerült biztonságosan rögzíteni a mentést. Az import megszakadt.'));
+        if (!(err instanceof UncertainWrite)) {
+          showMessage('Nem történt import', backupError(err, 'Nem sikerült biztonságosan rögzíteni a mentést. Az import megszakadt.'));
+        }
         return false;
       }
     };
@@ -2581,7 +2589,7 @@ function App() {
 
   const exportAppData = useCallback(async () => {
     try {
-      await appStorageWriteQueue.catch(() => undefined);
+      await ready();
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const fileName = `fizrutin-export-${stamp}.json`;
       const payload = createBackupPayload(tasks, expenses, shoppingItems, {
@@ -3279,8 +3287,7 @@ function App() {
           <MaterialCommunityIcons name="database-alert-outline" size={42} color={colors.warning} />
           <Text style={styles.storageErrorTitle}>Az adatok nem tölthetők be biztonságosan</Text>
           <Text style={styles.storageErrorText}>
-            Érintett részek: {failedLabels.join(', ')}. Az app nem írta felül a korábbi mentést, és a
-            szerkesztést is letiltotta, hogy semmi ne vesszen el.
+            Érintett részek: {failedLabels.join(', ')}. A szerkesztés az adatok védelmében szünetel.
           </Text>
           {!!loadReasons.length && <Text style={styles.storageErrorText}>{loadReasons.join('\n')}</Text>}
           {yearFix && storageLoadErrors.length===1 && <View style={{alignSelf:'stretch',gap:8}}>
@@ -3300,6 +3307,9 @@ function App() {
             <MaterialCommunityIcons name="refresh" size={19} color="#05201c" />
             <Text style={styles.chipTextStrong}>Betöltés újrapróbálása</Text>
           </TouchableOpacity>
+          {appStorage.isLocked() ? <Text style={styles.storageErrorHint}>
+            Ne töröld az app adatait, és ne indíts új importot. Próbáld újra a betöltést, ha a tárhely ismét elérhető.
+          </Text> : <>
           <TouchableOpacity
             accessibilityRole="button"
             style={[styles.chip, styles.storageRetryButton]}
@@ -3324,6 +3334,7 @@ function App() {
           <Text style={styles.storageErrorHint}>
             Ha a hiba ismétlődik, ne töröld az app adatait; próbálj visszaállítani egy korábbi FizRutin-exportot.
           </Text>
+          </>}
         </View>
         </ScrollView>
       </SafeAreaView>
@@ -9601,9 +9612,10 @@ const styles = StyleSheet.create({
 export type AppStyles = typeof styles;
 
 export default function RootApp() {
+  const [revision,setRevision]=useState(0);
   return (
     <SafeAreaProvider>
-      <App />
+      <App key={revision} restart={()=>setRevision(n=>n+1)} />
     </SafeAreaProvider>
   );
 }

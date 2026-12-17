@@ -196,7 +196,7 @@ test('Azonos lapok újrahasználata, kötegelt import megszakítása és sikerte
   const loaded=JSON.parse(await createStorage(store).getItem(table));
   assert.deepEqual(loaded,[...Array(39).fill('old'),'new']);
   fault='after';
-  await assert.rejects(importRows('next',33));
+  assert.equal(await importRows('next',33),'verified');
   assert.equal(await createStorage(store).getItem(beforeRestoreKey),'next');
   assert.equal(JSON.parse(await createStorage(store).getItem(table)).at(-1),'next');
 });

@@ -22,6 +22,13 @@ type Index = Record<string, RecordInfo | Table>;
 type Snapshot = {space: string; index: Index};
 export type PageUpdate = { rows: number; width: number; changed: [number, string][] };
 export type StorageEntry = [string, string | PageUpdate];
+export type CommitResult = void | 'verified';
+type PendingSwitch = {previous:string|null; manifest:string; isImport:boolean};
+export class UncertainWrite extends Error {
+  constructor() {
+    super('Nem állapítható meg, melyik mentés aktív. Az írásokat az adatok újbóli ellenőrzéséig leállítottuk.');
+  }
+}
 
 const indexKey = '@fizrutin/v10-index';
 const oldJournal = '@fizrutin/import-transaction';
@@ -124,6 +131,38 @@ function assemble(key: string, info: RecordInfo | Table, data: Map<string, strin
 
 export function createStorage(store: Store) {
   const snapshot = async () => decodeIndex(await store.getItem(indexKey));
+  let pending:PendingSwitch|undefined;
+  const isLocked=()=>!!pending;
+
+  // Az API hibája nem bizonyítja, hogy az indexcsere elmaradt. Amíg ezt
+  // vizsgáljuk, egyik rekeszbe sem szabad írni, takarítani sem szabad.
+  // A teljes visszaolvasás csak hibánál fut, nem terheli a normál írásokat.
+  async function checkSwitch(change:PendingSwitch) {
+    const active=await store.getItem(indexKey);
+    if (active!==change.manifest && active!==change.previous) throw new UncertainWrite();
+    if (active===change.manifest) {
+      const {index,space}=decodeIndex(active);
+      for (const [k,info] of Object.entries(index)) {
+        const key=space+k;
+        if ('pages' in info) {
+          for (let i=0;i<info.pages.length;i+=32) {
+            const batch=info.pages.slice(i,i+32);
+            const parts=batch.flatMap(([slot,count],j)=>fragments(pageKey(key,i+j),slot,count));
+            const data=new Map(await store.multiGet(parts));
+            for (const [j,[slot,count,sum]] of batch.entries()) {
+              const keys=fragments(pageKey(key,i+j),slot,count);
+              const page=keys.map(part=>data.get(part));
+              if (page.some(v=>v==null) || checksum(page.join(''))!==sum) throw error();
+            }
+          }
+        } else {
+          assemble(key,info,new Map(await store.multiGet(keysOf(key,info))));
+        }
+      }
+    }
+    if (await store.getItem(indexKey)!==active) throw new UncertainWrite();
+    return active===change.manifest ? 'applied' as const : 'unchanged' as const;
+  }
 
   async function getItems(keys: string[]) {
     const {index:current,space} = await snapshot();
@@ -205,19 +244,20 @@ export function createStorage(store: Store) {
     return result;
   }
 
-  async function multiSet(entries: StorageEntry[]) {
+  async function multiSet(entries: StorageEntry[]):Promise<CommitResult> {
+    if (pending) throw new UncertainWrite();
     if (!entries.length) return;
-    if (!entries.some(([key])=>key===beforeRestoreKey)) return commit(entries,await snapshot(),[]);
     const raw=await store.getItem(indexKey);
     const current=decodeIndex(raw);
+    if (!entries.some(([key])=>key===beforeRestoreKey)) return commit(entries,current,[],raw);
     const changed=await reusePages(entries,current);
     const writes:[string,string][]=[];
     try {
-      await commit(changed,current,writes,true);
+      return await commit(changed,current,writes,raw,true);
     } catch (reason) {
       // Ha az eredeti index még aktív, egy félbemaradt import újonnan
       // lefoglalt rekeszei felszabadíthatók. Kétes kimenetelnél nem törlünk.
-      if (writes.length && await store.getItem(indexKey).catch(()=>undefined)===raw) {
+      if (!pending && writes.length && await store.getItem(indexKey).catch(()=>undefined)===raw) {
         await store.multiRemove(writes.map(([k])=>k)).catch(()=>undefined);
       }
       throw reason;
@@ -227,25 +267,28 @@ export function createStorage(store: Store) {
   // Csak megerősített teljes importnál. Sérült indexből a szabad rekesz sem
   // állapítható meg biztonságosan. A régi index nyers példánya az új névtér
   // damaged-index kulcsa lesz; a régi töredékek és a régi importnapló maradnak.
-  async function replaceDamaged(entries: StorageEntry[]) {
+  async function replaceDamaged(entries: StorageEntry[]):Promise<CommitResult> {
+    if (pending) throw new UncertainWrite();
     if (!store.getAllKeys || !entries.length) throw error();
     const space = '@fizrutin/recovered/'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'/';
     const [all,raw] = await Promise.all([store.getAllKeys(),store.getItem(indexKey)]);
     if (all.some(k=>k.startsWith(space))) throw error();
     const writes: [string,string][] = [[space+'damaged-index',raw ?? 'null']];
     try {
-      await commit(entries,{space,index:{}},writes);
+      return await commit(entries,{space,index:{}},writes,raw,true);
     } catch (reason) {
       // Egy sikertelen, nagy helyreállítás ne foglalja el az újrapróbáláshoz
       // szükséges helyet. Bizonytalan kimenetelnél inkább mindent megtartunk.
-      if (await store.getItem(indexKey).catch(()=>undefined) === raw) {
+      if (!pending && await store.getItem(indexKey).catch(()=>undefined) === raw) {
         await store.multiRemove(writes.map(([key])=>key)).catch(()=>undefined);
       }
       throw reason;
     }
   }
 
-  async function commit(entries: StorageEntry[], {index:next,space}: Snapshot, writes: [string,string][], batch=false) {
+  async function commit(entries: StorageEntry[], {index:next,space}: Snapshot, writes: [string,string][],
+                        raw:string|null, isImport=false):Promise<CommitResult> {
+    if (pending) throw new UncertainWrite();
     const obsolete: string[] = [];
     for (const [key, value] of new Map(entries)) {
       const old = next[key];
@@ -277,16 +320,34 @@ export function createStorage(store: Store) {
       next[key] = {rows,width,pages};
     }
     const manifest = encodeIndex(next,space);
-    if (batch) {
+    if (isImport) {
       // Az index csak az összes részlet sikeres írása után cserélődik.
       for (let i=0;i<writes.length;i+=16) await store.multiSet(writes.slice(i,i+16));
     } else if (writes.length) await store.multiSet(writes);
-    await store.setItem(indexKey, manifest);
+    let result:CommitResult=undefined;
+    try {
+      await store.setItem(indexKey, manifest);
+    } catch (reason) {
+      pending={previous:raw,manifest,isImport};
+      const outcome=await checkSwitch(pending).catch(()=>{throw new UncertainWrite();});
+      pending=undefined;
+      if (outcome==='unchanged') throw reason;
+      result='verified';
+    }
     // Az indexcsere utáni takarítás nem teheti sikertelenné a már végleges mentést.
     if (obsolete.length) await store.multiRemove(obsolete).catch(()=>undefined);
+    return result;
   }
 
   async function recoverPendingImportTransaction() {
+    const change=pending;
+    const outcome=change ? await checkSwitch(change).catch(()=>{throw new UncertainWrite();}) : undefined;
+    await recover();
+    pending=undefined;
+    if (change) return {outcome,isImport:change.isImport};
+  }
+
+  async function recover() {
     const {index:current,space} = await snapshot();
     const raw = space ? null : await store.getItem(oldJournal);
     if (raw !== null) {
@@ -329,6 +390,6 @@ export function createStorage(store: Store) {
     if (orphans.length) await store.multiRemove(orphans).catch(()=>undefined);
   }
 
-  return { getItem, getItems, hasItem, fingerprint, multiSet, replaceDamaged,
+  return { getItem, getItems, hasItem, fingerprint, multiSet, replaceDamaged, isLocked,
     setItem: (k: string, v: string) => multiSet([[k, v]]), recoverPendingImportTransaction };
 }

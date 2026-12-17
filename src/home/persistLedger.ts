@@ -1,5 +1,5 @@
 import type { Ledger, Home } from './ledger';
-import type { PageUpdate, StorageEntry } from './storage';
+import type { CommitResult, PageUpdate, StorageEntry } from './storage';
 
 type Entry = [string, string];
 type Saved = {ledger: Ledger; active: boolean};
@@ -33,7 +33,7 @@ function collect(entries: StorageEntry[], key: string, width: number, rows: unkn
   if (changed.length || rows.length !== prev?.length) entries.push([key, {rows:rows.length, width, changed}]);
 }
 
-type Commit = (entries: StorageEntry[])=>Promise<void>;
+type Commit = (entries: StorageEntry[])=>Promise<CommitResult>;
 export function createLedgerStorage(commit: Commit, replaceDamaged?: Commit) {
   let saved: Saved | undefined;
   let queue = Promise.resolve();
@@ -67,12 +67,13 @@ export function createLedgerStorage(commit: Commit, replaceDamaged?: Commit) {
       entries.push([keys.home, JSON.stringify({documents:ledger.home.documents,alerts:ledger.home.alerts,
         stock:{locations,categories}, layout:2, journal:!!journal})]);
     }
-    if (entries.length) await persist(entries);
+    const result=entries.length ? await persist(entries) : undefined;
     saved = {ledger,active};
+    return result;
   }
   function write(ledger: Ledger, active:boolean, extra?: Entry[], damaged=false) {
     const next = queue.then(()=>save(ledger,active,extra,damaged));
-    queue = next.catch(()=>undefined);
+    queue = next.then(()=>undefined,()=>undefined);
     return next;
   }
   return {
