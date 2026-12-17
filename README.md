@@ -21,6 +21,9 @@ Helyben működő Android-alkalmazás a pénzügyek, határidők, leltár és be
 - A kapcsolt időszak részlete számít a kártyán, az összesítőben és az értesítésben is. A statisztika esedékesség szerint januárhoz rendel egy januári díjat. Lefedett időszak szerinti felosztásnál az előző decemberre eső rész az előző évbe kerül.
 - A Teendők először a legrégebbi elmaradást mutatja, utána a mai és a későbbi teendőket. Az összecsukható háttérlista a rendezettek elérésére is szolgál. A képernyő a kártyákat görgetés közben tölti be. Az Otthon kártya kiemeli a legsürgősebb lejárt vagy hét napon belül esedékes határidőt.
 
+- Az éven átívelő egyszeri díj sem sorozat: a 2027. január 10. – 2028. január 9. időszakra megadott 12 000 Ft egyetlen esedékesség. Az előjelzés és az esedékesség napi értesítés ettől még két külön jelzés lehet. A **Rezsi** havi szabálya nem vonatkozik a **Heti** emlékeztetőre, ha közben típust váltasz.
+- Új vagy módosított kapcsolt elszámolási időszak nem fedheti át a többit. Ütközésnél megnyitható a meglévő időszak; a régi átfedéseket kézzel kell egyeztetni. A **Sorozat** törlése előtt ellenőrizd az érintett időszakok és befizetések számát. Az egyetlen időszak törlése külön művelet. A legutóbbi módosítás visszavonható.
+
 ## Otthon
 
 A **Teendők → Otthon** kártyáról nyílik. Az öt alsó fül megmaradt. A hat számláló szűrt listára visz. A hamarosan lejáró csoport a mai naptól a 90. napig tart. Az elfogyott tételek nem szerepelnek még egyszer a pozitív, de minimumon vagy alatta lévő készletek között.
@@ -31,6 +34,16 @@ A **Teendők → Otthon** kártyáról nyílik. Az öt alsó fül megmaradt. A h
 - **Bevásárlólista** – a kapcsolt sor kipipálása átvétel. Az ár az adott vásárlás teljes ára. A csoporthoz kapcsolt nyugtát a listás árak helyett számítjuk. Téves átvételnél a teljesített sorra koppints. A visszavonás nem eredményezhet negatív készletet. A törlés csak az előzményt és a hozzá tartozó listás árat törli, a készletet és a külön felvett nyugtát nem.
 - **Tárolási helyek** – egymásba ágyazott, kereshető helyek. Átnevezéskor a kapcsolatok megmaradnak. Törléskor szükség esetén válassz másik helyet.
 - **Készletmozgások** – nyitás, fogyasztás, beszerzés, bevétel, korrekció, selejtezés, áthelyezés és visszavonás. A gyors ±1 utolsó művelete 9 másodpercig visszavonható. Darabos egységeknél egész számot, más egységeknél legfeljebb három tizedesjegyet használj. A tizedesvessző is működik.
+
+### Eszközcsoportok
+
+1. Az **Otthoni leltárban** vedd fel a tartalék fogkefét fogyóeszközként. A készlet darabszám; a kiszerelés azt adja meg, hány darab van egy csomagban. Kapcsold be a készletfigyelést, és ha szeretnéd, az automatikus listázást is.
+2. Ha vezetnéd a cseréket, a **Napló és karbantartás** alatt hozz létre egy általános témát és benne egy ismétlődő tervet.
+3. Az **Otthon → Eszközcsoportok → Új eszközcsoport** képernyőn adj nevet, például „Fogszabályzó és ápolás”. Válassz ikont, színt, tetszés szerint jegyzetet és kedvenc jelölést. Add hozzá a meglévő fogkefét, válaszd ki a témát, majd a tételhez a cseretervet. A kedvenceket az Otthon tetejéről közvetlenül megnyithatod.
+4. A **Bontás** egy egységet vesz le a készletből. Témával naplóbejegyzést is készít; hozzárendelt tervnél a **Csere** annak teljesítését és a következő határt is kezeli. Kilométeres tervnél add meg a mai óraállást. A minimum elérésekor a megszokott beszerzési szabályok érvényesek. Új kiadás nem keletkezik.
+5. Tévedéskor a **Visszavonás** együtt állítja vissza a készletet, igényt, listát és naplót. Ezt még a következő adatmódosítás és a csoport bezárása előtt használd. A készletmozgás és ellenmozgása látható marad.
+
+Egy termék több csoporthoz is tartozhat. Mindegyik ugyanazt a készletet és beszerzést mutatja, a csoport törlése csak a csoportot érinti. A **+1 db** és **+1 csomag (30 db)** közvetlen készletnövelés. Már nyitott rendelésnél ehelyett nyisd meg az igényt, és az **Átvettem** műveletet használd, hogy a fennmaradó mennyiség is csökkenjen. Részátvételnél csak a most fizetett összeget add meg.
 
 ### Rendezés, tervezés és nyugták
 
@@ -52,6 +65,8 @@ A **Teendők → Otthon** kártyáról nyílik. Az öt alsó fül megmaradt. A h
 - A megadott költség alapból csak naplóadat. A **Kiadásként is elszámolom** pozitív összeggel és dátummal egy kapcsolt kiadást hoz létre. Ezt a naplóból módosíthatod vagy vonhatod vissza. A naptárban egyszer látszik; a statisztika a 25 évnél régebbi kiadásokat is tartalmazza. Külön felvitt nyugtát nem kapcsolunk automatikusan. Dátum nélkül nincs naptári hely és pénzügyi könyvelés.
 - A közeledő és esedékes tervek a Teendők oldalon is megjelennek. A dátumos jelzések budapesti idő szerint 09:00-ra készülnek. Androidon a **Napló és karbantartás** csatorna és a terv saját kapcsolója számít. A rendszer az előjelzést, majd az esedékességet külön kezeli, több egyszerre aktuális jelzést összevonhat. A diszkrét mód elrejti a részleteket.
 
+- Ha új tervnél törlöd az ismétlődést, a korábban bekapcsolt „utolsó elvégzés” nem teljesíti a jövőbeli egyszeri tervet. Egy 09:00-ra tervezett, 09:01-kor még kézbesítésre váró jelzést átnevezés vagy diszkrét módra váltás esetén sem tekintünk pusztán az idő alapján megjelenítettnek.
+
 ### Otthoni értesítések
 
 Az Otthon fejlécének harangjánál ellenőrizhető az Android-engedély, az ütemezés és a hiányzó jelzések javítása. A határidők alapból 90, 30, 7 és 1 nappal előtte, valamint a lejárat napján 09:00-kor jeleznek. Az időpont és a napok tételenként módosíthatók. Diszkrét módban a megnevezés a teljes értesítésből kimarad. A számítás a budapesti naptárt követi. A tavaszi kimaradó órát előretoljuk, az őszi ismétlődő óránál az első előfordulást használjuk.
@@ -65,13 +80,14 @@ A korábbi 12 alkalom helyett 400 napos gördülő feladatterv készül; ha csak
 ## Adatmegőrzés
 
 - Az adatok helyben, automatikusan mentődnek, és normál alkalmazásfrissítéskor megmaradnak.
-- Napló használatakor a JSON verziója **11**: a feladatok, költések, bevásárlólista, határidők, leltár és beállítások mellett a témák, tervek, bejegyzések és a kapcsolt kiadások is átkerülnek. Napló nélkül továbbra is 10-es JSON készül. A 11-es mentéshez naplót támogató alkalmazás kell. Készülékfüggő értesítésazonosítót nem visz át. A fájl olvasható szöveg, tartsd védett helyen. A beillesztés korlátja 20 millió karakter. A fájlos átvitel mérethatára **60 000 000 bájt** UTF-8-ban (az eddigi 20 millió UTF-16 kódegység legfeljebb ennyi). Ez nem ígéret arra, hogy egy ekkora fájl tartalma a készüléken elfér.
+- Eszközcsoportokkal **12**-es JSON készül, a napló meglétét külön jelöljük és a tétel-, téma- és tervhivatkozásokat ellenőrizzük. A kézi, automatikus és import előtti mentésben is megmaradnak a csoportok. Csoportok nélkül, napló használatakor a JSON verziója **11**: a feladatok, költések, bevásárlólista, határidők, leltár és beállítások mellett a témák, tervek, bejegyzések és a kapcsolt kiadások is átkerülnek. Napló és csoportok nélkül továbbra is 10-es JSON készül. A régebbi alkalmazás nem tudja beolvasni az újabb mentésformátumot. Készülékfüggő értesítésazonosítót nem visz át. A fájl olvasható szöveg, tartsd védett helyen. A beillesztés korlátja 20 millió karakter. A fájlos átvitel mérethatára **60 000 000 bájt** UTF-8-ban (az eddigi 20 millió UTF-16 kódegység legfeljebb ennyi). Ez nem ígéret arra, hogy egy ekkora fájl tartalma a készüléken elfér.
 - A Beállítások a jelenlegi JSON méretét mutatja; 20 MB-tól előre figyelmeztet. A nagy mentést fájlként használd. Az írás és a fájlolvasás részletekben történik, rendszeresen visszaadva a vezérlést a felületnek. Az import ellenőrzéséhez és véglegesítéséhez továbbra is kell memória és átmeneti szabad hely.
 - Egyetlen beazonosítható hibás kezdő- vagy záróév esetén a betöltési hibalapon megadható a helyes év. A javítás ellenőrzi a dátumsorrendet és az előzménykulcsokat, ütközésnél nem ír, az eredeti tétellistát külön helyi másolatban őrzi meg. Az azonosíthatatlan hibát nem törli. Hiányzó szülővel vagy hibás nyugtakapcsolattal a korábbi verziók importja is megáll.
-- **Frissítéskor** a korábbi helyi adatok beolvasódnak, az új modul üresen indul. **Visszaállításkor** a teljes, 5–9. verziós mentés jóváhagyása kiüríti az abban még nem szereplő Otthon modult is. Előbb készíts friss exportot! A korábbi részleges mentés a hiányzó részeket megőrzi, ütköző kapcsolatokkal nem alkalmazható. A 10-es és 11-es teljes mentés minden adatot lecserél. A 10-esben nincs Napló, így annak visszatöltése a jelenlegi naplókat is kiveszi az aktív adatokból. Az ellenőrzés megelőzi a véglegesítést.
+- **Frissítéskor** a korábbi helyi adatok beolvasódnak, az új modul üresen indul. **Visszaállításkor** a teljes, 5–9. verziós mentés jóváhagyása kiüríti az abban még nem szereplő Otthon modult is. Előbb készíts friss exportot! A korábbi részleges mentés a hiányzó részeket megőrzi, ütköző kapcsolatokkal nem alkalmazható. A 10–12-es teljes mentés minden adatot lecserél. A 10-es és 11-es mentések még nem tartalmaznak csoportokat, ezért a visszaállításuk a mostani csoportokat is kiveszi az aktív adatokból. A 10-esben nincs Napló, így annak visszatöltése a jelenlegi naplókat is kiveszi az aktív adatokból. Az ellenőrzés megelőzi a véglegesítést.
 - Az Android AsyncStorage adatbázisához 50 MiB van beállítva. A nagy értékek legfeljebb 180 000 karakteres darabokban íródnak az inaktív rekeszbe. Az új állapot egyetlen indexcserével válik olvashatóvá. A mozgásnapló külön változáskövetést kap, de a készlettel és vásárlással közösen véglegesül. Írás közben a régi és az új adatoknak egyszerre kell elférniük. A böngésző tárhelye ettől különálló és kisebb lehet.
 - Az eredeti nyugtához visszatérés választható kapcsolati adata a `pendingReceipt`. A korábbi helyi adatok ellenőrzés után automatikusan lapozott formába kerülnek. A készletmozgások lapjai 100, a termékek 16, az igények, naplótémák és tervek 32, a bejegyzések, vásárlások és költések 64 sorosak. A végéről számozott lapok nem tolódnak el új mozgáskor. A módosult lapok és ellenőrzőösszegeik közös indexcserével válnak érvényessé. Korábbi appverzióra visszaállás előtt exportálj: a régi app a lapozott helyi tárat nem ismeri.
-- Importkor az ép kiinduló állapot ellenőrzött v10 vagy v11 másolata a cserével együtt rögzül. Androidon két váltott privát fájlból mindig az adatbázisban kijelölt a visszaállítási példány. A fájlt még az indexcsere előtt visszaolvassuk, ellenőrizzük a méretét, az ellenőrzőösszegét és az adatkapcsolatait. A korábbi közvetlen JSON és a webes változat is olvasható marad. Teljes importnál a bájtra egyező adatlapokat nem írjuk újra. A **Beállítások → Import előtti állapot visszaállítása** a legutóbbi import előtti állapothoz visz vissza. Egy ilyen másolat marad, azt a következő import lecseréli. Helyhiánynál vagy sikertelen ellenőrzésnél a csere nem történik meg. Sérült kiinduló tárra csak teljes mentést tölts vissza: a hibás adatokat külön nyers formában őrizzük meg fejlesztői mentéshez, azok nem állíthatók vissza egy gombbal.
+- Importkor az ép kiinduló állapot ellenőrzött v10, v11 vagy v12 másolata a cserével együtt rögzül. Androidon két váltott privát fájlból mindig az adatbázisban kijelölt a visszaállítási példány. A fájlt még az indexcsere előtt visszaolvassuk, ellenőrizzük a méretét, az ellenőrzőösszegét és az adatkapcsolatait. A korábbi közvetlen JSON és a webes változat is olvasható marad. Teljes importnál a bájtra egyező adatlapokat nem írjuk újra. A **Beállítások → Import előtti állapot visszaállítása** a legutóbbi import előtti állapothoz visz vissza. Egy ilyen másolat marad, azt a következő import lecseréli. Helyhiánynál vagy sikertelen ellenőrzésnél a csere nem történik meg. Sérült kiinduló tárra csak teljes mentést tölts vissza: a hibás adatokat külön nyers formában őrizzük meg fejlesztői mentéshez, azok nem állíthatók vissza egy gombbal.
+- Ha a helyi tár az indexcsere közben hibát jelez, az app felfüggeszti az írást. Az új indexet és a hozzá tartozó lapokat visszaellenőrzi; ha a régi index maradt aktív, az import nem történt meg. Bizonytalan eredménynél lezárja a régi írási sort és újratölti a tényleges állapotot. Ha ez sem sikerül, a szerkesztés tiltva marad. Ilyenkor ne töröld az app adatait.
 - Az automatikus, kétgenerációs eszközmentés a gyors változtatásokat 5 másodpercig összegyűjti, háttérbe lépéskor megpróbálja azonnal elindítani a mentést. Az előzőleg mentett, változatlan állapotról nem készít újabb teljes JSON-t. Ez nem késlelteti a normál helyi mentést. A kézi export és a külső másolat külön állapot: a 90 napos emlékeztető csak a felhasználó által igazolt külső fájl dátumától számít.
 - A kézi JSON-exportot rendszeresen külső helyre is el kell menteni. Az alkalmazás eltávolítása, az Android „Adatok törlése” művelete, a telefon elvesztése vagy gyári visszaállítása a helyi adatokat és a helyi gördülő mentést is eltávolíthatja.
 - A csomagazonosító (`com.sheva91.FizRutin`) és az EAS-projekt azonosítója kiadások között nem változtatható meg adatvesztés nélküli frissítéshez.
@@ -89,7 +105,25 @@ A korábbi 12 alkalom helyett 400 napos gördülő feladatterv készül; ha csak
 
 Node 22.19.0, helyi futás, kizárólag mesterséges adatok. Az összehasonlításhoz a Git-előzmények is szükségesek. A számok gépterheléstől függenek, nem Android- vagy képernyőmérések. A pénzügyi hibajavítások szándékosan eltérő eredményeit külön regressziós esetek ellenőrzik.
 
-| Parancs | Adatok és mérés | Korábbi → jelenlegi |
+**Óraállás szerkesztése, a `d48f223` változathoz viszonyítva** – `npm run bench:journal-pipeline`. A kiinduló állapot már betöltött napló, 100 jármű, 100 terv és aktív előzménykeresés. Az eredmény 11 váltott mérés mediánja.
+
+| Bejegyzés | Előtte | Utána | Eredeti előzménytömb számozott elemeinek olvasása |
+| ---: | ---: | ---: | ---: |
+| 10 000 | 259,16 ms | 18,22 ms | 50 000 → 0 |
+| 50 000 | 1 031,88 ms | 16,69 ms | 250 000 → 0 |
+
+A mérés az óraállás mentésétől a módosult adatlapok előkészítésén át a Teendők, Otthon, Napló keresése és az értesítési terv adatainak előállításáig tart. Külön ellenőrzi a sorrend, a jelzések és az utólag kért havi bontás egyezését. A nulla olvasás a már indexelt előzménytömbre vonatkozik, nem a teljes munkára. Az első betöltés, az új bejegyzés, a tényleges lemezírás, a React kirajzolása és a natív kézbesítés nincs a mérésben.
+
+**Ellenőrzési határok**
+
+- Automatizált: `npm test`, `npm run typecheck`, `npm run check` és Android-export. A pénzügyi számítások, az érvényességi időszakok és a készlet/napló közös visszavonása konkrét eredményeket ellenőrző teszteket kaptak.
+- Szimulált: két eltérő, 65 költéses állapot importja, hibát jelző indexírás, újraolvasási hiba és új költés. Ellenőrzött siker után 65 importált és egy új sor, nulla régi sor marad. A 09:00-kor ütemezett, 09:01-kor még várakozó értesítést tesztadapterrel vizsgáljuk.
+- Webes próba: 360 és 320 CSS-képpont, utóbbin nagyított betűk, hosszú magyar név, fókuszváltás, kedvenc, bontás, visszavonás, 30-ból 1 átvétele és 29 fennmaradó darab; megerősítés megszakítása. Nem Android-emuláció.
+- Fizikai Androidon még ellenőrizendő a tényleges rendszerbetűméret, a megnyíló billentyűzet melletti mentés, a lezárt képernyőn késő értesítés átnevezése és diszkrét módja, valamint az import megszakítása és újraindítása elkülönített tesztadatokkal.
+
+**Korábbi összehasonlító mérések** (eltérő kiinduló verziók és mérési határok):
+
+| Parancs | Adatok és mérés | Korábbi → a méréskori eredmény |
 | --- | --- | --- |
 | `npm run bench:tasks` | 1000 havi díj, 100 gyermek, 24 hónap, 7 mérés mediánja, azonos kártyák | `40a92bb`: 1011,91 → 131,29 ms |
 | `npm run bench:journal` | 100 jármű és terv, 10 000 bejegyzés (5000 könyvelt), 100 leolvasás | `40a92bb`: 5190,08 → 6,58 ms; leolvasásonként 5 → 0 teljes naplóbejárás |
