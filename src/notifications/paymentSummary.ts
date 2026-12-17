@@ -14,6 +14,7 @@ export type PaymentSummaryEntry = {
   settlementTask: SummaryTask;
   settlementIsPaid: boolean;
   settlementConflict: boolean;
+  settlementAmount?: number;
   activityStatus: string;
 };
 
@@ -40,7 +41,9 @@ export function buildPaymentSummary(
   let unknownAmountCount = 0;
   for (const entry of unpaid) {
     const task = entry.settlementTask;
-    const amount = task.monthlyAmount ?? task.amount;
+    // A pontos havi részlet eltérhet a kerekített átlagtól. Régi hívóknál
+    // (nincs előfordulási dátum) megmarad a korábbi alapértelmezés.
+    const amount = 'settlementAmount' in entry ? entry.settlementAmount : task.monthlyAmount ?? task.amount;
     if (entry.settlementConflict || task.paymentType === 'nincs összeg' ||
         amount === undefined || !Number.isFinite(amount) || amount < 0) {
       unknownAmountCount += 1;

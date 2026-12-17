@@ -1,4 +1,5 @@
 import type { Task } from '../../App';
+import { lastYear, validYear } from '../dates';
 
 export function toLocalDateKey(year: number, month: number, day: number) {
   return `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
@@ -9,9 +10,8 @@ export function toMonthKey(year: number, month: number) {
 }
 
 export function resolveOccurrenceDay(task: Task, year: number, month: number) {
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const baseDay = task.dueDay ?? 1;
-  return Math.max(1, Math.min(baseDay, daysInMonth));
+  const day = Math.max(1, task.dueDay ?? 1);
+  return day <= 28 ? day : Math.min(day, new Date(year, month + 1, 0).getDate());
 }
 
 export function getTaskOccurrenceKey(task: Task, year: number, month: number) {
@@ -19,24 +19,38 @@ export function getTaskOccurrenceKey(task: Task, year: number, month: number) {
 }
 
 export function getTaskYear(task: Task, refDate: Date): number {
-  // Ha az évet kifejezetten megadták, használd azt
-  if (task.dueYear) return task.dueYear;
+  // A régi, év nélküli tétel esedékességét ne toljuk át a következő
+  // évre pusztán azért, mert az aktuális hónapban már elmaradása van.
+  return task.dueYear ?? refDate.getFullYear();
+}
 
-  const currentYear = refDate.getFullYear();
-  const currentMonth = refDate.getMonth();
-  // Tasks have no stored year; place them in the nearest occurrence within the rolling window.
-  return task.dueMonth < currentMonth ? currentYear + 1 : currentYear;
+// Záródátum önmagában nem keletkeztet havi fizetési kötelezettséget.
+// A korábbi időszakos gyermekek között ismétlődés nélküli is van.
+export function isBillingPeriod(task: Task) {
+  return task.endDueMonth !== undefined && task.itemType !== 'reminder'
+    && (!task.recurrence || task.recurrence === 'havi')
+    && (!!task.parentTaskId || task.monthlyAmount !== undefined || task.paymentType === 'rezsi');
+}
+
+export function monthStep(task: Task) {
+  if (!task.recurrence) return isBillingPeriod(task) ? 1 : 0;
+  return task.recurrence === 'havi' ? 1 : task.recurrence === 'negyedéves' ? 3 : task.recurrence === 'féléves' ? 6 : 12;
+}
+
+export function lastOccurrenceMonth(task: Task, startYear: number) {
+  if (!task.recurrence && !isBillingPeriod(task)) return startYear * 12 + task.dueMonth;
+  if (task.endDueMonth === undefined) return lastYear * 12 + 11;
+  return (task.endDueYear ?? startYear) * 12 + task.endDueMonth;
 }
 
 export function getTaskOccurrenceDatesInMonth(task: Task, year: number, month: number): Date[] {
+  if (!validYear(year) || month < 0 || month > 11) return [];
   const startYear = task.dueYear ?? year;
   const targetIdx = year * 12 + month;
   const startIdx = startYear * 12 + task.dueMonth;
   if (targetIdx < startIdx) return [];
-  const endIdx = task.endDueMonth === undefined
-    ? undefined
-    : (task.endDueYear ?? startYear) * 12 + task.endDueMonth;
-  if (endIdx !== undefined && targetIdx > endIdx) return [];
+  const endIdx = lastOccurrenceMonth(task, startYear);
+  if (targetIdx > endIdx) return [];
 
   if (task.recurrence === 'napi' || task.recurrence === 'heti') {
     const incrementDays = task.recurrence === 'napi' ? 1 : 7;
@@ -56,19 +70,41 @@ export function getTaskOccurrenceDatesInMonth(task: Task, year: number, month: n
     return occurrences;
   }
 
-  if (!task.recurrence) {
-    if (endIdx === undefined && targetIdx !== startIdx) return [];
-  } else {
-    const step = task.recurrence === 'havi' ? 1 : task.recurrence === 'negyedéves' ? 3 : task.recurrence === 'féléves' ? 6 : 12;
-    if ((targetIdx - startIdx) % step !== 0) return [];
-  }
+  const step = monthStep(task);
+  if (step && (targetIdx - startIdx) % step !== 0) return [];
 
   const day = resolveOccurrenceDay(task, year, month);
   // Az elszámolási időszak minden érintett hónaphoz saját részletet és
   // fizetési kulcsot kap, a záró hónap töredékére is (pl. 01.15–02.10).
-  const isPeriod = task.monthlyAmount !== undefined || (!!task.parentTaskId && !task.recurrence);
-  if (!isPeriod && targetIdx === endIdx && task.endDueDay !== undefined && day > task.endDueDay) return [];
+  if (targetIdx === endIdx && task.endDueMonth === month && task.endDueDay !== undefined &&
+      day > task.endDueDay && !isBillingPeriod(task)) return [];
   return [new Date(year, month, day)];
+}
+
+export function getNextOccurrenceDate(task: Task, date: Date): Date | null {
+  const year = date.getFullYear();
+  if (task.recurrence === 'napi' || task.recurrence === 'heti') {
+    const next = new Date(year, date.getMonth(), date.getDate() + (task.recurrence === 'napi' ? 1 : 7));
+    if (!validYear(next.getFullYear())) return null;
+    const end = lastOccurrenceMonth(task, task.dueYear ?? year);
+    const index = next.getFullYear() * 12 + next.getMonth();
+    return index > end || (index === end && next.getDate() > (task.endDueDay ?? 31)) ? null : next;
+  }
+  const step = monthStep(task);
+  if (!step) return null;
+  const index = year * 12 + date.getMonth() + step;
+  return getTaskOccurrenceDatesInMonth(task, Math.floor(index / 12), index % 12)[0] ?? null;
+}
+
+export function indexTaskChildren(tasks: Task[]) {
+  const childrenByParentId = new Map<string, Task[]>();
+  for (const task of tasks) {
+    if (!task.parentTaskId) continue;
+    const children = childrenByParentId.get(task.parentTaskId);
+    if (children) children.push(task);
+    else childrenByParentId.set(task.parentTaskId, [task]);
+  }
+  return childrenByParentId;
 }
 
 export function getCoveringPeriodChildren(tasks: Task[], task: Task, year: number, month: number) {
@@ -103,21 +139,41 @@ export function plannedForMonth(task: Task, year: number, month: number) {
   return periodInstallment(task.amount, count, index);
 }
 
+// Csak új tétel felvételekor használjuk. A régi, ténylegesen rögzített
+// részfizetéseket nem írjuk át az első részlet összege alapján.
+export function initializePayment(task: Task, paid: boolean, paidAt: string, defaultYear: number): Task {
+  const paidByMonth: Record<string, boolean> = {};
+  const paidByOccurrence: Record<string, boolean> = {};
+  const paidAmounts: Record<string, number> = {};
+  const paidAtByOccurrence: Record<string, string> = {};
+  const period = isBillingPeriod(task);
+  if (paid && task.itemType !== 'reminder') {
+    const startYear = task.dueYear ?? defaultYear;
+    const first = startYear * 12 + task.dueMonth;
+    const last = period ? lastOccurrenceMonth(task, startYear) : first;
+    for (let i = first; i <= last; i++) {
+      const year = Math.floor(i / 12), month = i % 12;
+      const key = getTaskOccurrenceKey(task, year, month);
+      if (task.recurrence !== 'napi' && task.recurrence !== 'heti') paidByMonth[toMonthKey(year, month)] = true;
+      paidByOccurrence[key] = true;
+      if (task.amount !== undefined || task.monthlyAmount !== undefined) paidAmounts[key] = Math.round(plannedForMonth(task, year, month));
+      paidAtByOccurrence[key] = paidAt;
+    }
+  }
+  return {...task, paid: paid && task.itemType !== 'reminder' && !task.recurrence && !period,
+    paidByMonth, paidByOccurrence, paidAmounts, paidAtByOccurrence, deletedOccurrences: {}};
+}
+
 type BillVisitor = (task: Task, date: Date, key: string, planned: number, paid: number | undefined) => void;
 
 // A havi összesítő és a többéves statisztika ugyanazokat az előfordulásokat
 // számolja. A láthatósági időszak, emlékeztető és fizetési idő nem esedékesség.
 export function forEachBillOccurrence(
-  tasks: Task[], firstMonth: number, lastMonth: number, reference: Date, visit: BillVisitor
+  tasks: Task[], firstMonth: number, lastMonth: number, reference: Date, visit: BillVisitor,
+  coverageHorizon?: (task: Task, lastMonth: number) => number
 ) {
   const byId = new Map(tasks.map(task => [task.id, task]));
-  const childrenByParentId = new Map<string, Task[]>();
-  for (const task of tasks) {
-    if (!task.parentTaskId) continue;
-    const children = childrenByParentId.get(task.parentTaskId);
-    if (children) children.push(task);
-    else childrenByParentId.set(task.parentTaskId, [task]);
-  }
+  const childrenByParentId = indexTaskChildren(tasks);
   for (const source of tasks) {
     if (source.itemType === 'reminder') continue;
     const parent = source.parentTaskId ? byId.get(source.parentTaskId) : undefined;
@@ -126,11 +182,9 @@ export function forEachBillOccurrence(
       ? { ...source, dueYear: parent?.dueYear ?? getTaskYear(source, reference) } : source;
     const startYear = task.dueYear ?? reference.getFullYear();
     const start = startYear * 12 + task.dueMonth;
-    const end = task.endDueMonth !== undefined
-      ? (task.endDueYear ?? startYear) * 12 + task.endDueMonth
-      : task.recurrence ? lastMonth : start;
+    const end = Math.min(lastOccurrenceMonth(task, startYear), coverageHorizon?.(task, lastMonth) ?? lastMonth);
     const children = childrenByParentId.get(task.id);
-    for (let i = Math.max(start, firstMonth); i <= Math.min(end, lastMonth); i++) {
+    for (let i = Math.max(start, firstMonth); i <= end; i++) {
       const year = Math.floor(i / 12);
       const month = i % 12;
       if (children && getCoveringPeriodChildren(children, task, year, month).length) continue;
@@ -163,13 +217,10 @@ export function isOccurrenceDeleted(task: Task, occurrenceKey: string) {
 
 export function isOccurrencePaid(task: Task, occurrenceKey: string, year: number, month: number) {
   if (isOccurrenceDeleted(task, occurrenceKey)) return false;
-  const monthKey = toMonthKey(year, month);
-  return (
-    task.paidByOccurrence?.[occurrenceKey] ??
+  return task.paidByOccurrence?.[occurrenceKey] ??
     task.paidByMonth?.[occurrenceKey] ??
-    task.paidByMonth?.[monthKey] ??
-    false
-  );
+    task.paidByMonth?.[toMonthKey(year, month)] ??
+    false;
 }
 
 export function getOccurrencePaidAmount(task: Task, occurrenceKey: string, year: number, month: number) {
@@ -178,16 +229,4 @@ export function getOccurrencePaidAmount(task: Task, occurrenceKey: string, year:
   return task.paidAmounts?.[occurrenceKey] ?? task.paidAmounts?.[monthKey];
 }
 
-export function parseIsoDateStrict(value?: string): Date | null {
-  if (!value || typeof value !== 'string') return null;
-  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if ([year, month, day].some((n) => Number.isNaN(n))) return null;
-  if (month < 1 || month > 12) return null;
-  const daysInMonth = new Date(year, month, 0).getDate();
-  if (day < 1 || day > daysInMonth) return null;
-  return new Date(year, month - 1, day);
-}
+export { parseIsoDateStrict } from '../dates';

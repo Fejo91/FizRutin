@@ -1,7 +1,8 @@
 import type { Task } from '../../App';
 import {
   getCoveringPeriodChildren, getTaskOccurrenceDatesInMonth, getTaskOccurrenceKey,
-  isOccurrenceDeleted, isOccurrencePaid, plannedForMonth, toLocalDateKey,
+  getTaskYear, indexTaskChildren, isBillingPeriod, isOccurrenceDeleted, isOccurrencePaid,
+  lastOccurrenceMonth, plannedForMonth, toLocalDateKey,
 } from '../finance/occurrences';
 import type { Candidate } from '../home/alerts';
 
@@ -33,17 +34,12 @@ type ToTime = (key: string) => number;
 // esedékesség megmarad akkor is, ha a kezdőnap vagy az előrefizetés miatt
 // a teljes ablak üres. Egy tétel napi két azonos időpontja egy jelzés.
 export function taskNotices(tasks: Task[], rules: NotificationRules, today: string, toTime: ToTime): Candidates {
-  const children = new Map<string, Task[]>();
-  for (const task of tasks) {
-    if (!task.parentTaskId) continue;
-    const list = children.get(task.parentTaskId) ?? [];
-    list.push(task);
-    children.set(task.parentTaskId, list);
-  }
+  const children = indexTaskChildren(tasks);
   const firstDay = Date.parse(today + 'T00:00:00Z');
   const horizon = firstDay + rollingDays * 86400000;
   const thisYear = Number(today.slice(0,4));
   const currentMonth = thisYear * 12 + Number(today.slice(5,7)) - 1;
+  const reference = new Date(thisYear, currentMonth % 12, 1);
   const times = new Map<string,number>();
   const todayTime = toTime(today);
   const jobs: Candidate[] = [];
@@ -66,12 +62,11 @@ export function taskNotices(tasks: Task[], rules: NotificationRules, today: stri
     }
   }
   for (const raw of tasks) {
-    if (raw.parentTaskId || (!raw.recurrence && raw.paid && raw.endDueMonth === undefined)) continue;
-    const task = raw.dueYear === undefined ? {...raw, dueYear:thisYear} : raw;
-    const firstMonth = (task.dueYear ?? thisYear) * 12 + task.dueMonth;
-    const periodEnd = task.endDueMonth !== undefined
-      ? (task.endDueYear ?? task.dueYear ?? thisYear) * 12 + task.endDueMonth
-      : task.recurrence ? 9999 * 12 + 11 : firstMonth;
+    if (raw.parentTaskId || (!raw.recurrence && raw.paid && !isBillingPeriod(raw))) continue;
+    const task = raw.dueYear === undefined ? {...raw, dueYear:getTaskYear(raw, reference)} : raw;
+    const startYear = task.dueYear ?? thisYear;
+    const firstMonth = startYear * 12 + task.dueMonth;
+    const periodEnd = lastOccurrenceMonth(task, startYear);
     const related = children.get(task.id) ?? [];
     const notices = new Map<number, Candidate>();
     // Figyelembe vesszük az ablakon kívüli esedékesség ablakba eső

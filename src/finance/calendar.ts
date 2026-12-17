@@ -1,7 +1,7 @@
 import type { Task } from '../../App';
 import {
   getCoveringPeriodChildren, getOccurrencePaidAmount, getTaskOccurrenceDatesInMonth, getTaskYear,
-  isOccurrenceDeleted, isOccurrencePaid, plannedForMonth, toLocalDateKey,
+  isOccurrenceDeleted, isOccurrencePaid, monthStep, plannedForMonth, toLocalDateKey,
 } from './occurrences';
 
 type AnnualYear = (task: Task, year: number, month: number, reference: Date) => number | null;
@@ -29,7 +29,7 @@ export function calendarOccurrences(
     occurrenceYear = dueYear;
     occurrenceMonth = task.dueMonth;
   } else if (task.recurrence === 'negyedéves' || task.recurrence === 'féléves') {
-    const step = task.recurrence === 'negyedéves' ? 3 : 6;
+    const step = monthStep(task);
     const current = year * 12 + month;
     const start = getTaskYear(task, today) * 12 + task.dueMonth;
     if (current < start) return [];

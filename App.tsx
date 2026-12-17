@@ -3,30 +3,43 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
+import { File as DeviceFile, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Notifications from 'expo-notifications';
 import { createStorage } from './src/home/storage';
-import { alreadyBackedUp, beforeRestoreKey, confirmExternalCopy, externalKey, fingerprintKey, needsExternalCopy, recoveryEntry } from './src/home/backupPolicy';
+import { alreadyBackedUp, beforeRestoreKey, confirmExternalCopy, externalKey, fingerprintKey, needsExternalCopy } from './src/home/backupPolicy';
+import { BACKUP_WARNING_BYTES, MAX_BACKUP_BYTES, checkBackupSize, formatBackupSize, queueBackup, readBackupJSON, streamBackup } from './src/home/backupStream';
+import { prepareRecovery, readBackupFile, readRecovery, writeBackupFile } from './src/home/backupFiles';
 import { createLedgerStorage, readLedgerStorage, keys as ledgerKeys } from './src/home/persistLedger';
 import { changeJournal } from './src/garage/accounting';
 import type { Garage } from './src/garage/model';
 import { overview as journalOverview } from './src/garage/overview';
 import { JournalLinks } from './src/garage/JournalLinks';
+import { parseMonthDay, isValidDateKey, dateHint, validTimestamp } from './src/dates';
+import { backupError } from './src/backupErrors';
+import { assertTaskLinks, validTaskDates, normalizeOccurrenceKeys, yearProblem, repairYear, type YearProblem } from './src/finance/taskValidation';
+import { actionLabel, cardBase, controlBase, dangerBase, fonts, palette, spacing } from './src/theme';
 import CalendarJump from './src/home/CalendarJump';
 import { plain, dayKey, type AssetDates, type ShoppingCategory, type Expense, type ShoppingItem } from './src/home/types';
 import {
   calculateMonthlyBillSummary, getCoveringPeriodChildren, getOccurrencePaidAmount,
-  getTaskYear, periodInstallment,
+  getTaskYear, getNextOccurrenceDate, indexTaskChildren, initializePayment, isBillingPeriod, plannedForMonth,
   getTaskOccurrenceKey, isOccurrenceDeleted, isOccurrencePaid, parseIsoDateStrict, resolveOccurrenceDay, toLocalDateKey, toMonthKey,
 } from './src/finance/occurrences';
+import {
+  buildTaskEntries, defaultPredictiveWindowDays, getAnnualVisibleFromMonth, getOccurrenceRevealDate,
+  getReferenceOccurrenceDateForActivity, getTaskActivityStatus, isAnnualTaskPaidForYear,
+  isTaskVisibleInActiveList, normalizeAnnualVisibleFromMonth, type ActivityStatus,
+} from './src/finance/taskActivity';
 import { calendarBillTotals, calendarOccurrences, type CalendarOccurrence } from './src/finance/calendar';
 import {
   buildFinancialAllocationForOccurrence, createCoverageAllocation, type StatisticsBasis,
 } from './src/finance/statistics';
 import StatisticsScreen from './src/finance/StatisticsScreen';
 import { changeStock, changeDeadline, emptyHome, validateHome, type Home, type Ledger } from './src/home/ledger';
-import { assertPurchaseDay, clearCompleted, completeShopping, deleteShopping, parseQuantity, resizeShopping, syncShoppingDetails, undoShopping, type StockData } from './src/home/stock';
+import { editShopping } from './src/home/shoppingEdit';
+import { clearCompleted, completeShopping, deleteShopping, undoShopping, type StockData } from './src/home/stock';
 import type { ReceiptChoice } from './src/home/receipts';
 import HomeScreen, { DeadlineRow, HomeShortcut, type HomeRoute } from './src/home/HomeScreen';
 import { homeNotificationTarget } from './src/home/alerts';
@@ -110,7 +123,6 @@ type DueStatus = {
   tone: 'danger' | 'warning' | 'muted' | 'accent' | 'success' | 'default';
 };
 
-type ActivityStatus = 'late' | 'active' | 'upcoming' | 'settled' | 'background';
 type VisibilityModeAfterPaid = 'hideUntilNext' | 'dimInCalendar' | 'alwaysShow';
 type ReappearanceMode = 'periodStart' | 'daysBeforeDue';
 
@@ -153,7 +165,7 @@ const Tab = createBottomTabNavigator();
 const STORAGE_KEY = '@fizrutin/tasks';
 const SETTINGS_STORAGE_KEY = '@fizrutin/settings';
 const LAST_EXPORT_AT_STORAGE_KEY = '@fizrutin/last-export-at';
-const MAX_IMPORT_TEXT_LENGTH = 20_000_000;
+const MAX_PASTE_LENGTH = 20_000_000;
 const AUTOMATIC_BACKUP_CURRENT_FILE = 'fizrutin-automatikus-mentes.json';
 const AUTOMATIC_BACKUP_PREVIOUS_FILE = 'fizrutin-automatikus-mentes-elozo.json';
 const AUTOMATIC_BACKUP_TEMP_FILE = 'fizrutin-automatikus-mentes.tmp';
@@ -171,18 +183,9 @@ Notifications.setNotificationHandler({
 });
 
 const colors = {
-  background: '#07111f',
-  surface: 'rgba(15, 29, 46, 0.92)',
-  surfaceStrong: 'rgba(29, 48, 69, 0.94)',
-  border: 'rgba(148, 163, 184, 0.14)',
-  text: '#f4f7fb',
-  subtle: '#bdc9d8',
-  muted: '#8191a5',
-  accent: '#5eead4',
-  accent2: '#7dd3fc',
-  danger: '#fb7185',
-  warning: '#fbbf24',
-  success: '#4ade80',
+  ...palette, surfaceStrong:palette.elevated, border:palette.line,
+  subtle:palette.soft, accent:palette.mint, accent2:palette.blue,
+  danger:palette.red, warning:palette.warn, success:palette.green,
 };
 
 const months = [
@@ -215,11 +218,9 @@ const monthFromLabels = [
   'decembertől',
 ];
 
-let taskStatusSnapshot: Task[] = [];
 let shoppingNotificationSyncQueue: Promise<void> = Promise.resolve();
 let shoppingNotificationRevision = 0;
 let appStorageWriteQueue: Promise<void> = Promise.resolve();
-let automaticBackupQueue: Promise<string | null> = Promise.resolve(null);
 let cachedBudapestDateFormatter: Intl.DateTimeFormat | undefined;
 let cachedHungarianNumberFormatter: Intl.NumberFormat | undefined;
 
@@ -367,15 +368,16 @@ function getAutomaticBackupUris() {
   };
 }
 
-async function writeAutomaticDeviceBackup(payload: ReturnType<typeof createBackupPayload>) {
+function recoveryFile(slot:0|1) {
+  return new DeviceFile(Paths.document, 'fizrutin-import-elott-'+slot+'.json');
+}
+
+async function writeAutomaticDeviceBackup(payload: ReturnType<typeof createBackupPayload>, stale:()=>boolean) {
   const uris = getAutomaticBackupUris();
   if (!uris) return null;
 
-  const raw = JSON.stringify(payload);
-  if (raw.length > MAX_IMPORT_TEXT_LENGTH) throw new Error('A biztonsági mentés túl nagy.');
-  await FileSystem.writeAsStringAsync(uris.temporary, raw, {
-    encoding: FileSystem.EncodingType.UTF8,
-  });
+  const result = await writeBackupFile(new DeviceFile(uris.temporary),payload,Paths.availableDiskSpace,{overwrite:true,stale});
+  if (!result || stale()) return null;
 
   const currentInfo = await FileSystem.getInfoAsync(uris.current);
   if (currentInfo.exists) {
@@ -383,30 +385,29 @@ async function writeAutomaticDeviceBackup(payload: ReturnType<typeof createBacku
     await FileSystem.moveAsync({ from: uris.current, to: uris.previous });
   }
   await FileSystem.moveAsync({ from: uris.temporary, to: uris.current });
-  return uris.current;
+  return {date:payload.exportedAt,size:result.size};
 }
 
 async function readAutomaticDeviceBackup(current: Ledger): Promise<unknown | null> {
   const uris = getAutomaticBackupUris();
   if (!uris) return null;
 
+  let error:unknown;
   for (const uri of [uris.current, uris.previous, uris.temporary]) {
     try {
       const info = await FileSystem.getInfoAsync(uri);
       if (!info.exists) continue;
-      const raw = await FileSystem.readAsStringAsync(uri, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      if (raw.length > MAX_IMPORT_TEXT_LENGTH) continue;
-      const payload = JSON.parse(raw);
+      const payload = await readBackupFile(new DeviceFile(uri));
       // Szintaktikailag helyes, de sérült állomány helyett próbáljuk az előzőt.
       if (!Number.isInteger(payload?.version) || payload.version < 5) continue;
       parseBackup(payload, {visibilityModeAfterPaid:'hideUntilNext'}, current);
       return payload;
     } catch (err) {
+      error ??= err;
       console.warn('Automatikus mentés olvasási hiba', err);
     }
   }
+  if (error) throw error;
   return null;
 }
 
@@ -489,10 +490,16 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
     return rejectImport('Az Otthon adatokat csak 10-es vagy 11-es verziójú mentésből lehet beolvasni.');
   }
   const taskCandidates = imported.map((item) => normalizeImportedTask(item));
-  if (taskCandidates.some((item) => item === null)) {
-    return rejectImport('A mentés legalább egy sérült vagy érvénytelen tételt tartalmaz; semmit sem importáltunk.');
+  const invalidIndex = taskCandidates.indexOf(null);
+  if (invalidIndex !== -1) {
+    const row = imported[invalidIndex] as Partial<Task> | null;
+    const reason = row && !validTaskDates({...row, dueMonth:Number(row.dueMonth)})
+      ? 'Hibás dátum vagy fordított időszak. '+dateHint
+      : 'Sérült vagy érvénytelen tétel.';
+    return rejectImport((invalidIndex+1)+'. tétel: '+reason+' Semmit sem importáltunk.');
   }
   const normalized = taskCandidates as Task[];
+  assertTaskLinks(normalized);
   if (hasDuplicateIds(normalized)) {
     return rejectImport('A mentésben ismétlődő tételazonosító található; semmit sem importáltunk.');
   }
@@ -574,27 +581,23 @@ function parseBackup(payload: unknown, fallbackSettings: AppSettings, current: L
 
   const effectiveExpenses = importedExpenses ?? expenses;
   const effectiveShoppingList = importedShoppingList ?? shoppingItems;
+  assertShoppingLinks(effectiveShoppingList,effectiveExpenses);
+  const sourceHome = rawVersion >= 10 ? parsedPayload.home : isCompleteBackupVersion ? emptyHome() : current.home;
+  const home = validateHome(sourceHome, effectiveShoppingList, effectiveExpenses);
+  return {home,tasks: normalized,settings,expenses: importedExpenses,shoppingList: importedShoppingList};
+}
+
+function assertShoppingLinks(effectiveShoppingList: ShoppingItem[], effectiveExpenses: Expense[]) {
   const effectiveGroups = buildShoppingPurchaseGroups(effectiveShoppingList);
   const effectiveGroupsById = new Map(effectiveGroups.map((group) => [group.id, group] as const));
   const hasMismatchedLinkedDate = effectiveExpenses.some((expense) => {
     if (!expense.shoppingPurchaseGroupId) return false;
     const linkedGroup = effectiveGroupsById.get(expense.shoppingPurchaseGroupId);
-    return linkedGroup ? linkedGroup.purchasedOn !== expense.purchasedAt : rawVersion >= 10;
+    return !linkedGroup || linkedGroup.purchasedOn !== expense.purchasedAt;
   });
   if (hasMismatchedLinkedDate) {
-    return rejectImport('A mentésben egy kapcsolt nyugta és bevásárlási gyűjtő dátuma eltér; semmit sem importáltunk.');
+    throw new Error('Hibás nyugtakapcsolat: a bevásárlási gyűjtő hiányzik vagy eltér a vásárlás napja.');
   }
-
-  const sourceHome = rawVersion >= 10 ? parsedPayload.home : isCompleteBackupVersion ? emptyHome() : current.home;
-  const home = validateHome(sourceHome, effectiveShoppingList, effectiveExpenses);
-  return {
-    home,
-    tasks: normalized,
-    settings,
-    expenses: importedExpenses,
-    shoppingList: importedShoppingList,
-  };
-
 }
 
 // Háttérben a lista pozíciója és mezői megmaradnak, a fa nem épül újra minden leütésre.
@@ -604,7 +607,8 @@ const TabContent = React.memo(({children}:React.PropsWithChildren<{active:boolea
 const notificationRules = {getOccurrenceRevealDate, isAnnualTaskPaidForYear, formatAmount};
 
 function App() {
-  const { width: viewportWidth } = useWindowDimensions();
+  const { width: viewportWidth, fontScale } = useWindowDimensions();
+  const compactWidth=viewportWidth/Math.max(1,fontScale)<310;
   const calendarColumnWidth = Math.max(240, Math.min(400, viewportWidth - 68));
   const [tasks, setTasks] = useState<Task[]>([]);
   const tasksRef = useRef(tasks);
@@ -675,6 +679,9 @@ function App() {
   const [selectedShoppingIds, setSelectedShoppingIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [storageLoadErrors, setStorageLoadErrors] = useState<string[]>([]);
+  const [loadReasons,setLoadReasons]=useState<string[]>([]);
+  const [yearFix,setYearFix]=useState<{raw:string;issue:YearProblem}>();
+  const [correctYear,setCorrectYear]=useState('');
   const [storageWriteErrors, setStorageWriteErrors] = useState<string[]>([]);
   const [lastConfirmedAt,setLastConfirmedAt] = useState<string|null>(null);
   const [recoveryAvailable,setRecoveryAvailable] = useState(false);
@@ -682,6 +689,8 @@ function App() {
   const [lastExportAt, setLastExportAt] = useState<string | null>(null);
   const [automaticBackupAvailable, setAutomaticBackupAvailable] = useState(false);
   const [lastAutomaticBackupAt, setLastAutomaticBackupAt] = useState<string | null>(null);
+  const [backupSize, setBackupSize] = useState<number|string|null>(null);
+  const [lastAutoSize, setLastAutoSize] = useState(0);
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
   const [startDate, setStartDate] = useState('');
@@ -827,12 +836,17 @@ function App() {
   const loadTasks = useCallback(async () => {
     try {
       const stored = await appStorage.getItem(STORAGE_KEY);
-      if (stored) {
+      if (stored!==null) {
         const parsed = JSON.parse(stored);
         if (!Array.isArray(parsed)) throw new Error('A tárolt tétellista formátuma érvénytelen.');
         const candidates = parsed.map((item) => normalizeImportedTask(item));
-        if (candidates.some((item) => item === null)) throw new Error('A tárolt tétellista sérült elemet tartalmaz.');
+        if (candidates.some((item) => item === null)) {
+          const issue=yearProblem(parsed,normalizeImportedTask);
+          if (issue) setYearFix({raw:stored,issue});
+          throw new Error(issue?'Érvénytelen évszám egy tételben.':'A tárolt tétellista sérült elemet vagy hibás dátumot tartalmaz.');
+        }
         const normalized = candidates as Task[];
+        assertTaskLinks(normalized);
         if (hasDuplicateIds(normalized)) throw new Error('A tárolt tétellista ismétlődő azonosítót tartalmaz.');
         setTasks(normalized);
       } else {
@@ -842,7 +856,7 @@ function App() {
       setStorageLoadErrors((current) => current.filter((key) => key !== 'tasks'));
     } catch (err) {
       console.warn('Hiba a betöltéskor', err);
-      setTasks(normalizeTasks(getSampleTasks()));
+      setLoadReasons(r=>[...r,backupError(err,'A tételek nem olvashatók.')]);
       setStorageLoadErrors((current) => Array.from(new Set([...current, 'tasks'])));
     }
   }, []);
@@ -902,6 +916,7 @@ function App() {
       setStorageLoadErrors((current) => current.filter((key) => key !== 'settings'));
     } catch (err) {
       console.warn('Hiba a beállítások betöltéskor', err);
+      setLoadReasons(r=>[...r,backupError(err,'A beállítások nem olvashatók.')]);
       setStorageLoadErrors((current) => Array.from(new Set([...current, 'settings'])));
     }
   }, []);
@@ -915,6 +930,7 @@ function App() {
       if (expenses.includes(null) || shopping.includes(null) || hasDuplicateIds(expenses) ||
           hasDuplicateIds(shopping) || hasDuplicateShoppingPurchaseGroupLinks(expenses) ||
           hasConflictingShoppingPurchaseGroupDates(shopping)) throw new Error('Sérült vagy ismétlődő vásárlás.');
+      assertShoppingLinks(shopping,expenses);
       const home = validateHome(rawHome ?? emptyHome(), shopping, expenses);
       if (paged) ledgerStorage.hydrate({home,shopping,expenses}, active === 'true');
       replaceLedger({expenses, shopping, home});
@@ -924,6 +940,7 @@ function App() {
       setStorageLoadErrors(current => current.filter(k => k !== 'shopping' && k !== 'expenses'));
     } catch (err) {
       console.warn('Költések, bevásárlólista és Otthon betöltési hibája', err);
+      setLoadReasons(r=>[...r,backupError(err,'A költések vagy az Otthon adatai sérültek.')]);
       setStorageLoadErrors(current => Array.from(new Set([...current, 'expenses', 'shopping'])));
     }
   }, [replaceLedger]);
@@ -972,6 +989,9 @@ function App() {
   const loadAllData = useCallback(async () => {
     setLoading(true);
     setStorageLoadErrors([]);
+    setLoadReasons([]);
+    setYearFix(undefined);
+    setCorrectYear('');
     storageLoadSucceededRef.current = {
       tasks: false,
       expenses: false,
@@ -983,6 +1003,7 @@ function App() {
       setRecoveryAvailable(await appStorage.hasItem(beforeRestoreKey));
     } catch (err) {
       console.warn('Félbemaradt import helyreállítási hibája', err);
+      setLoadReasons([backupError(err,'A korábbi mentés vagy az adatok indexe sérült.')]);
       setStorageLoadErrors(['tasks', 'expenses', 'settings', 'shopping']);
       setLoading(false);
       return;
@@ -990,6 +1011,24 @@ function App() {
     await Promise.all([loadTasks(), loadSettings(), loadLedger()]);
     setLoading(false);
   }, [loadTasks, loadSettings, loadLedger]);
+
+  const fixStoredYear=async()=>{
+    if (!yearFix || importing.current || storageLoadErrors.length!==1) return;
+    importing.current=true;
+    setLoading(true);
+    try {
+      await queueAppStorageWrite(async()=>{
+        const {raw,issue}=yearFix;
+        if (raw!==await appStorage.getItem(STORAGE_KEY)) throw new Error('A lista változott. Először töltsd be újra.');
+        const corrected=repairYear(raw,issue,Number(correctYear),normalizeImportedTask);
+        const original='@fizrutin/year-repair-'+Date.now().toString(36);
+        await appStorage.multiSet([[original,raw],[STORAGE_KEY,corrected]]);
+      });
+      await loadAllData();
+    } catch (error) {
+      showMessage('Sikertelen javítás',backupError(error));
+    } finally { importing.current=false; setLoading(false); }
+  };
 
   useEffect(() => {
     void loadAllData();
@@ -1086,6 +1125,7 @@ function App() {
         const info = await FileSystem.getInfoAsync(uri);
         if (!info.exists) continue;
         setAutomaticBackupAvailable(true);
+        setLastAutoSize(info.size);
         if (typeof info.modificationTime === 'number') {
           setLastAutomaticBackupAt(new Date(info.modificationTime * 1000).toISOString());
         }
@@ -1109,10 +1149,7 @@ function App() {
     const save = () => {
       if (started || stale) return;
       started = true;
-      const payload = createBackupPayload(tasks, expenses, shoppingItems, {
-        visibilityModeAfterPaid, showBackgroundSectionExpanded:false, statisticsBasis, shoppingActive, paymentSummaryEnabled,
-      }, home);
-      automaticBackupQueue = automaticBackupQueue.catch(() => null).then(async () => {
+      void queueBackup(async () => {
         if (stale) return null;
         const uris = getAutomaticBackupUris();
         if (!uris) return null;
@@ -1122,17 +1159,20 @@ function App() {
           AsyncStorage.getItem(fingerprintKey), FileSystem.getInfoAsync(uris.current),
         ]);
         if (stale || alreadyBackedUp(signature,last,info.exists && info.size > 0,!storageWriteErrors.length)) return null;
+        const payload = createBackupPayload(tasks, expenses, shoppingItems, {
+          visibilityModeAfterPaid, showBackgroundSectionExpanded:false, statisticsBasis, shoppingActive, paymentSummaryEnabled,
+        }, home);
         // A jelző csak sikeres fájlcsere után érvényes. Megszakításkor újrapróbáljuk.
         await AsyncStorage.removeItem(fingerprintKey);
-        const uri = await writeAutomaticDeviceBackup(payload);
-        if (uri && signature && !stale && !storageWriteErrors.length) await AsyncStorage.setItem(fingerprintKey,signature);
-        return uri;
-      });
-      void automaticBackupQueue
-        .then((uri) => {
-          if (!uri) return;
+        const result = await writeAutomaticDeviceBackup(payload,()=>stale);
+        if (result && signature && !stale && !storageWriteErrors.length) await AsyncStorage.setItem(fingerprintKey,signature);
+        return result;
+      })
+        .then((result) => {
+          if (!result) return;
           setAutomaticBackupAvailable(true);
-          setLastAutomaticBackupAt(payload.exportedAt);
+          setLastAutoSize(result.size);
+          setLastAutomaticBackupAt(result.date);
           markStorageWriteSucceeded('automatikus eszközmentés');
         })
         .catch((err) => reportStorageWriteError('automatikus eszközmentés', err));
@@ -1155,6 +1195,23 @@ function App() {
     visibilityModeAfterPaid,
     paymentSummaryEnabled,
   ]);
+
+  useEffect(() => {
+    if (activeTab!=='Beállítások' || loading || storageLoadErrors.length) return;
+    let stale=false;
+    setBackupSize(null);
+    // Csak a megnyitott Beállítások kér mérőfutást, teljes JSON-példány nélkül.
+    void queueBackup(async ()=>{
+      if (stale) return null;
+      const payload=createBackupPayload(tasks,expenses,shoppingItems,{
+        visibilityModeAfterPaid,showBackgroundSectionExpanded:false,statisticsBasis,shoppingActive,paymentSummaryEnabled,
+      },home);
+      return streamBackup(payload,{measureOnly:true,stale:()=>stale});
+    }).then(size=>{ if (!stale) setBackupSize(size); })
+      .catch(error=>{ if (!stale) setBackupSize(backupError(error,'A méret nem mérhető.')); });
+    return ()=>{stale=true;};
+  },[activeTab,loading,storageLoadErrors.length,tasks,expenses,shoppingItems,visibilityModeAfterPaid,
+    statisticsBasis,shoppingActive,paymentSummaryEnabled,home]);
 
   useEffect(() => {
     if (!__DEV__) return;
@@ -1204,42 +1261,28 @@ function App() {
     const normalizedAmountText = shoppingAmount.trim().replace(/\s/g, '').replace(',', '.');
     const parsedAmount = normalizedAmountText ? Number(normalizedAmountText) : undefined;
     if (parsedAmount !== undefined && (!Number.isFinite(parsedAmount) || parsedAmount <= 0)) {
-      Alert.alert('Érvénytelen összeg', 'Az ár legyen nullánál nagyobb szám, vagy hagyd üresen.');
+      showMessage('Érvénytelen összeg', 'Az ár legyen nullánál nagyobb szám, vagy hagyd üresen.');
       return;
     }
     const amount = parsedAmount !== undefined ? Math.round(parsedAmount) : undefined;
     if (amount !== undefined && (!Number.isSafeInteger(amount) || amount < 1)) {
-      Alert.alert('Érvénytelen összeg', 'Az ár legalább 1 Ft legyen, vagy hagyd üresen.');
+      showMessage('Érvénytelen összeg', 'Az ár legalább 1 Ft legyen, vagy hagyd üresen.');
       return;
     }
     const editedPurchaseDate = shoppingPurchaseDate.trim();
     if (editingItem?.completed && !isValidDateKey(editedPurchaseDate)) {
-      Alert.alert('Érvénytelen vásárlási dátum', 'A dátum formátuma ÉÉÉÉ-HH-NN legyen.');
+      showMessage('Érvénytelen vásárlási dátum', dateHint);
       return;
     }
 
     if (editingShoppingItemId) {
       if (!editingItem) return showMessage('A tétel megváltozott', 'Nyisd meg újra a bevásárlólistát.');
       if (!applyShopping(data => {
-        if (editingSnapshot.current !== data.shopping.find(i => i.id === editingShoppingItemId)) {
-          throw new Error('A tétel közben megváltozott. Nyisd meg újra szerkesztésre.');
-        }
-        if (editingItem.completed) assertPurchaseDay(editedPurchaseDate);
-        if (editingItem.procurementId && !editingItem.completed) {
-          const quantity = parseQuantity(shoppingQuantity, editingItem.stockUnit!);
-          if (quantity !== editingItem.stockQuantity) data = resizeShopping(data, editingShoppingItemId, quantity);
-        }
-        const shopping = data.shopping.map(item => {
-          if (item.id === editingShoppingItemId) return {
-            ...item, title: normalizedTitle, category: shoppingCategory, amount,
-            note: shoppingNote.trim().slice(0, 240) || undefined,
-            quantity: item.procurementId ? item.quantity : shoppingQuantity.trim().slice(0, 60) || undefined,
-            purchasedOn: item.completed ? editedPurchaseDate : undefined,
-          };
-          return editingItem.completed && editingItem.purchaseGroupId && editingItem.purchaseGroupId === item.purchaseGroupId && item.completed
-            ? {...item, purchasedOn: editedPurchaseDate} : item;
+        if (editingSnapshot.current!==editingItem) throw new Error('Nyisd meg újra szerkesztésre a megváltozott tételt.');
+        return editShopping(data,editingItem,{
+          title:normalizedTitle,category:shoppingCategory,amount,note:shoppingNote,
+          quantity:shoppingQuantity,date:editedPurchaseDate,
         });
-        return syncShoppingDetails({...data, shopping});
       })) return;
       setEditingShoppingItemId(null);
     } else {
@@ -1296,7 +1339,7 @@ function App() {
     if (ids.length === 0) return;
     const purchasedOn = shoppingPurchaseDate.trim();
     if (!isValidDateKey(purchasedOn)) {
-      Alert.alert('Érvénytelen vásárlási dátum', 'A dátum formátuma ÉÉÉÉ-HH-NN legyen.');
+      showMessage('Érvénytelen vásárlási dátum', dateHint);
       return;
     }
     if (!applyShopping(data => completeShopping(data, ids, purchasedOn))) return;
@@ -1463,7 +1506,7 @@ function App() {
         ? parseMonthDay(startDate)
         : { dueMonth: todayDate.getMonth(), dueDay: undefined };
     if (!parsedDate) {
-      setError('Adj meg egy érvényes kezdő dátumot (ÉÉÉÉ-HH-NN), vagy hagyd üresen.');
+      setError('Kezdés: '+dateHint+' A mező üresen is maradhat.');
       return;
     }
 
@@ -1477,7 +1520,7 @@ function App() {
     } else if (!scheduleLocked && endDate.trim()) {
       parsedEndDate = parseMonthDay(endDate);
       if (!parsedEndDate) {
-        setError('Adj meg egy érvényes befejező dátumot (ÉÉÉÉ-HH-NN), vagy hagyd üresen.');
+        setError('Befejezés: '+dateHint+' A mező üresen is maradhat.');
         return;
       }
     }
@@ -1548,7 +1591,7 @@ function App() {
       parsedCoverageStart = parseMonthDay(coverageStartDate);
       parsedCoverageEnd = parseMonthDay(coverageEndDate);
       if (!parsedCoverageStart || !parsedCoverageEnd) {
-        setError('Érvénytelen lefedett időszak dátumok.');
+        setError('Lefedett időszak: '+dateHint);
         return;
       }
       const coverageStartYear = parsedCoverageStart.dueYear ?? todayDate.getFullYear();
@@ -1590,17 +1633,10 @@ function App() {
           ? (hasInterval ? Math.round(totalAmount / monthsDiff) : totalAmount)
           : calculatedMonthlyAmount
       : calculatedMonthlyAmount;
-    const billingPeriodLabel = hasInterval
+    const billingPeriodLabel = hasInterval && (paymentType==='rezsi' || monthlyAmount!==undefined || sourceTask?.parentTaskId)
       ? `Elszámolási időszak: ${formatDateLabel({ dueYear, dueMonth, dueDay })} – ${formatDateLabel({ dueYear: endDueYear, dueMonth: endDueMonth, dueDay: endDueDay })}`
       : undefined;
 
-    const occurrenceYear = dueYear ?? todayDate.getFullYear();
-    const occurrenceDay = Math.max(
-      1,
-      Math.min(dueDay ?? 1, new Date(occurrenceYear, dueMonth + 1, 0).getDate())
-    );
-    const occurrenceKey = toLocalDateKey(occurrenceYear, dueMonth, occurrenceDay);
-    const monthKey = toMonthKey(occurrenceYear, dueMonth);
     const initialIsPaid = !sourceTask && effectiveItemType === 'payment' && markAsPaidOnCreate;
 
     const editableFields: Omit<Task, 'id' | 'paid'> = {
@@ -1646,6 +1682,10 @@ function App() {
         : (hasCoverage && effectiveItemType === 'payment' ? allocationMode : 'dueDateOnly'),
     };
 
+    if (!validTaskDates(editableFields)) {
+      setError(dateHint);
+      return;
+    }
     setError(null);
     setLastSnapshot(tasks);
 
@@ -1677,22 +1717,10 @@ function App() {
         };
       }));
     } else {
-      const newTask = normalizeTask({
-        ...editableFields,
-        id: createId(),
-        paid: initialIsPaid && !finalRecurrence,
-        paidByMonth:
-          initialIsPaid && finalRecurrence !== 'napi' && finalRecurrence !== 'heti'
-            ? { [monthKey]: true }
-            : {},
-        paidByOccurrence: initialIsPaid ? { [occurrenceKey]: true } : {},
-        paidAmounts:
-          initialIsPaid && totalAmount !== undefined
-            ? { [occurrenceKey]: Math.round(totalAmount) }
-            : {},
-        paidAtByOccurrence: initialIsPaid ? { [occurrenceKey]: new Date().toISOString() } : {},
-        deletedOccurrences: {},
-      });
+      const newTask = normalizeTask(initializePayment(
+        { ...editableFields, id: createId(), paid: false },
+        initialIsPaid, new Date().toISOString(), todayDate.getFullYear()
+      ));
       setTasks((current) => [newTask, ...current]);
     }
     void homeNotifications.requestTaskAccess();
@@ -1910,95 +1938,11 @@ function App() {
 
   const validTaskIds = useMemo(() => new Set(taskById.keys()), [taskById]);
 
-  const taskChildrenByParentId = useMemo(() => {
-    const indexed = new Map<string, Task[]>();
-    tasks.forEach((task) => {
-      if (!task.parentTaskId) return;
-      const children = indexed.get(task.parentTaskId);
-      if (children) children.push(task);
-      else indexed.set(task.parentTaskId, [task]);
-    });
-    return indexed;
-  }, [tasks]);
-
-  const teendokEntries = useMemo(() => {
-    taskStatusSnapshot = tasks;
-    const activityOrder: Record<ActivityStatus, number> = {
-      late: 0,
-      active: 1,
-      upcoming: 2,
-      background: 3,
-      settled: 4,
-    };
-
-    const entries = [...tasks]
-      .filter((task) => !task.parentTaskId)
-      .map((task) => {
-        const activitySnapshot = getTaskActivitySnapshot(task, today);
-        if (!activitySnapshot) return null;
-        const { activityStatus, occurrenceDate } = activitySnapshot;
-        const coveringChildren = getCoveringPeriodChildren(
-          taskChildrenByParentId.get(task.id) ?? [],
-          task,
-          occurrenceDate.getFullYear(),
-          occurrenceDate.getMonth()
-        );
-        const settlementTask = coveringChildren.length === 1 ? coveringChildren[0] : task;
-        const occurrenceKey = settlementTask.id === task.id
-          ? toLocalDateKey(
-              occurrenceDate.getFullYear(),
-              occurrenceDate.getMonth(),
-              occurrenceDate.getDate()
-            )
-          : getTaskOccurrenceKey(
-              settlementTask,
-              occurrenceDate.getFullYear(),
-              occurrenceDate.getMonth()
-            );
-        const settlementIsPaid = isOccurrencePaid(
-          settlementTask,
-          occurrenceKey,
-          occurrenceDate.getFullYear(),
-          occurrenceDate.getMonth()
-        );
-        const resolvedActivityStatus =
-          settlementTask.id !== task.id && settlementIsPaid ? 'settled' : activityStatus;
-        return {
-          task,
-          settlementTask,
-          settlementConflict: coveringChildren.length > 1,
-          settlementIsPaid,
-          activityStatus: resolvedActivityStatus,
-          occurrenceDate,
-          lastSettlementLabel: getLastSettlementLabel(settlementTask),
-          occurrenceKey,
-        };
-      })
-      .filter((entry): entry is {
-        task: Task;
-        settlementTask: Task;
-        settlementConflict: boolean;
-        settlementIsPaid: boolean;
-        activityStatus: ActivityStatus;
-        occurrenceDate: Date;
-        lastSettlementLabel: string | null;
-        occurrenceKey: string;
-      } => entry !== null)
-      .sort((a, b) => {
-        const aOrder = activityOrder[a.activityStatus] ?? 99;
-        const bOrder = activityOrder[b.activityStatus] ?? 99;
-
-        if (aOrder !== bOrder) return aOrder - bOrder;
-
-        const aTime = a.occurrenceDate.getTime();
-        const bTime = b.occurrenceDate.getTime();
-        if (aTime !== bTime) return aTime - bTime;
-
-        return a.task.title.localeCompare(b.task.title, 'hu');
-      });
-
-    return entries;
-  }, [taskChildrenByParentId, tasks, today]);
+  const taskChildrenByParentId = useMemo(() => indexTaskChildren(tasks), [tasks]);
+  const teendokEntries = useMemo(
+    () => buildTaskEntries(tasks, today, taskChildrenByParentId),
+    [taskChildrenByParentId, tasks, today]
+  );
 
   const activeTeendokEntries = useMemo(
     () => teendokEntries.filter((entry) => isTaskVisibleInActiveList(entry.activityStatus)),
@@ -2147,7 +2091,7 @@ function App() {
       return;
     }
     if (!parseIsoDateStrict(parsedDate)) {
-      setExpenseError('A dátum formátuma ÉÉÉÉ-HH-NN legyen.');
+      setExpenseError(dateHint);
       return;
     }
     if (parsedDate > dayKey() && expenses.find(e=>e.id===editingExpenseId)?.purchasedAt !== parsedDate) {
@@ -2361,7 +2305,7 @@ function App() {
     const late = activeTeendokEntries.filter((entry) => entry.activityStatus === 'late');
     const upcoming = activeTeendokEntries.filter((entry) => entry.activityStatus !== 'late');
     const amountOf = (entries: typeof activeTeendokEntries) =>
-      entries.reduce((sum, entry) => sum + (entry.task.monthlyAmount ?? entry.task.amount ?? 0), 0);
+      entries.reduce((sum, entry) => sum + (entry.settlementAmount ?? 0), 0);
     return {
       lateCount: late.length,
       lateAmount: amountOf(late),
@@ -2369,6 +2313,12 @@ function App() {
       upcomingAmount: amountOf(upcoming),
     };
   }, [activeTeendokEntries]);
+
+  const taskSections=useMemo(()=>[
+    {key:'active',data:activeTeendokEntries},
+    ...(backgroundTeendokEntries.length
+      ? [{key:'background',data:showBackgroundSectionExpanded ? backgroundTeendokEntries : []}] : []),
+  ],[activeTeendokEntries,backgroundTeendokEntries,showBackgroundSectionExpanded]);
 
   const externalBackupReminderDue = Platform.OS !== 'web' && needsExternalCopy(lastConfirmedAt);
   const confirmExport = useCallback(async (stamp:string) => {
@@ -2465,12 +2415,7 @@ function App() {
   const applyImportedBackup = useCallback(async ({ tasks: importedTasks, settings, expenses: importedExpenses, shoppingList, home: importedHome }: ParsedBackupPayload) => {
     const localTasks = normalizeTasks(importedTasks).map((task) => ({ ...task, notificationIds: [] }));
     const nextShoppingList = shoppingList ?? shoppingItems;
-    const importedGroupIds = new Set(buildShoppingPurchaseGroups(nextShoppingList).map((group) => group.id));
-    const nextExpenses = (importedExpenses ?? expenses).map((expense) =>
-      expense.shoppingPurchaseGroupId && !importedGroupIds.has(expense.shoppingPurchaseGroupId)
-        ? { ...expense, shoppingPurchaseGroupId: undefined }
-        : expense
-    );
+    const nextExpenses = importedExpenses ?? expenses;
     const nextShoppingActive = settings.shoppingActive ?? shoppingActive;
     const persistedSettings: AppSettings = {
       ...settings,
@@ -2486,8 +2431,13 @@ function App() {
       const extra: [string,string][] = [];
       if (storageLoadErrors.length === 0) {
         const originalSettings = {visibilityModeAfterPaid, showBackgroundSectionExpanded:false, statisticsBasis, shoppingActive, paymentSummaryEnabled};
-        extra.push(recoveryEntry(createBackupPayload(tasks,expenses,shoppingItems,originalSettings,ledger.home),
-          value=>parseBackup(value,originalSettings,ledger),MAX_IMPORT_TEXT_LENGTH));
+        extra.push(await queueBackup(async ()=>{
+          await appStorageWriteQueue;
+          return prepareRecovery(createBackupPayload(tasks,expenses,shoppingItems,originalSettings,ledger.home),
+            value=>parseBackup(value,originalSettings,ledger),Platform.OS==='web'?undefined:{
+              previous:await appStorage.getItem(beforeRestoreKey),files:recoveryFile,free:Paths.availableDiskSpace,
+            });
+        }));
       }
       const nextLedger = {home: importedHome, expenses: nextExpenses, shopping: nextShoppingList};
       await queueAppStorageWrite(() => ledgerStorage.write(nextLedger, nextShoppingActive, [
@@ -2579,7 +2529,7 @@ function App() {
         return true;
       } catch (err) {
         console.warn('Import alkalmazási hiba', err);
-        showMessage('Hiba', 'Az import nem sikerült. Ellenőrizd az elérhető tárhelyet.');
+        showMessage('Nem történt import', backupError(err, 'Nem sikerült biztonságosan rögzíteni a mentést. Az import megszakadt.'));
         return false;
       }
     };
@@ -2610,18 +2560,14 @@ function App() {
 
   const restorePrior = useCallback(async () => {
     try {
-      const raw = await appStorage.getItem(beforeRestoreKey);
-      if (!raw || raw.length>MAX_IMPORT_TEXT_LENGTH) throw new Error();
-      const saved = JSON.parse(raw);
-      if (saved?.version !== 10 && saved?.version !== 11) throw new Error();
+      const saved = await queueBackup(async ()=>readRecovery(await appStorage.getItem(beforeRestoreKey),recoveryFile));
       await importBackupPayload(saved,{requireConfirmation:true});
-    } catch { showMessage('Nem történt visszaállítás','A korábbi másolat hiányzik vagy sérült.'); }
+    } catch (error) { showMessage('Nem történt visszaállítás',backupError(error,'A korábbi másolat hiányzik vagy sérült.')); }
   },[importBackupPayload]);
 
   const restoreAutomaticDeviceBackup = useCallback(async () => {
     try {
-      await automaticBackupQueue.catch(() => null);
-      const payload = await readAutomaticDeviceBackup(ledgerRef.current);
+      const payload = await queueBackup(()=>readAutomaticDeviceBackup(ledgerRef.current));
       if (!payload) {
         Alert.alert('Nincs helyi mentés', 'Ezen az eszközön még nem található használható automatikus FizRutin-mentés.');
         return;
@@ -2629,7 +2575,7 @@ function App() {
       await importBackupPayload(payload, { requireConfirmation: true });
     } catch (err) {
       console.warn('Automatikus mentés visszaállítási hiba', err);
-      Alert.alert('Hiba', 'Az automatikus eszközmentés nem állítható vissza.');
+      Alert.alert('Nem történt visszaállítás', backupError(err,'Az automatikus eszközmentés nem állítható vissza.'));
     }
   }, [importBackupPayload]);
 
@@ -2645,35 +2591,33 @@ function App() {
         shoppingActive,
         paymentSummaryEnabled,
       }, home);
-      const serializedPayload = JSON.stringify(payload);
-
-      if (serializedPayload.length > MAX_IMPORT_TEXT_LENGTH) {
-        showMessage(
-          'A mentés túl nagy',
-          'A mentés meghaladja a 20 millió karakteres korlátot. Ne töröld az app adatait, jelezd a fejlesztőnek.'
-        );
-        return;
-      }
-
+      const rememberExport = async () => {
+        // A kész fájl maradjon megosztható akkor is, ha épp a helyi
+        // adatbázis megtelése miatt van szükség külső mentésre.
+        try {
+          await queueAppStorageWrite(() => AsyncStorage.setItem(LAST_EXPORT_AT_STORAGE_KEY, payload.exportedAt));
+        } catch (error) {
+          console.warn('Az export időpontja nem tárolható.',error);
+        }
+        setLastExportAt(payload.exportedAt);
+      };
       if (Platform.OS === 'web') {
-        const url = URL.createObjectURL(new Blob([serializedPayload], {type:'application/json'}));
+        const parts:Uint8Array<ArrayBuffer>[]=[];
+        await queueBackup(()=>streamBackup(payload,{write:part=>parts.push(part)}));
+        const url = URL.createObjectURL(new Blob(parts, {type:'application/json'}));
         const link = document.createElement('a');
         link.download = fileName;
         link.href = url;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 30000);
-        await queueAppStorageWrite(() => AsyncStorage.setItem(LAST_EXPORT_AT_STORAGE_KEY, payload.exportedAt));
-        setLastExportAt(payload.exportedAt);
+        await rememberExport();
         return;
       }
       const baseDir = FileSystem.documentDirectory || FileSystem.cacheDirectory;
       if (!baseDir) throw new Error('Nem érhető el export könyvtár ezen az eszközön.');
       const fileUri = baseDir + fileName;
-      await FileSystem.writeAsStringAsync(fileUri, serializedPayload, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      await queueAppStorageWrite(() => AsyncStorage.setItem(LAST_EXPORT_AT_STORAGE_KEY, payload.exportedAt));
-      setLastExportAt(payload.exportedAt);
+      await queueBackup(()=>writeBackupFile(new DeviceFile(fileUri),payload,Paths.availableDiskSpace));
+      await rememberExport();
 
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(fileUri, {
@@ -2689,7 +2633,7 @@ function App() {
       }
     } catch (err) {
       console.warn('Export hiba', err);
-      showMessage('Hiba', 'Nem sikerült az exportálás.');
+      showMessage('Exportálási hiba', backupError(err,'Nem sikerült az exportálás.'));
     }
   }, [tasks, home, expenses, shoppingItems, visibilityModeAfterPaid, statisticsBasis, shoppingActive, paymentSummaryEnabled,confirmExport]);
 
@@ -2697,6 +2641,7 @@ function App() {
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: ['application/json', 'text/json', '*/*'],
+        base64: false,
         copyToCacheDirectory: true,
         multiple: false,
       });
@@ -2707,24 +2652,26 @@ function App() {
         showMessage('Hiba', 'A kiválasztott fájl nem olvasható.');
         return;
       }
-      // Az előszűrés bájtokban, a tényleges határ az exporttal azonos karakterszámban értendő.
-      if (typeof asset.size === 'number' && asset.size > MAX_IMPORT_TEXT_LENGTH * 3) {
-        showMessage('Hiba', 'A kiválasztott mentés túl nagy (legfeljebb 20 millió karakter lehet).');
-        return;
-      }
-
-      const raw = Platform.OS === 'web' && asset.file ? await asset.file.text() : await FileSystem.readAsStringAsync(asset.uri, {
-        encoding: FileSystem.EncodingType.UTF8,
+      const parsed = await queueBackup(async ()=>{
+        try {
+          if (typeof asset.size==='number') checkBackupSize(asset.size);
+          if (Platform.OS!=='web') return await readBackupFile(new DeviceFile(asset.uri));
+          const file=asset.file;
+          if (!file) throw new Error('A kiválasztott fájl nem olvasható.');
+          let offset=0;
+          return await readBackupJSON(file.size,async count=>{
+            const part=file.slice(offset,offset+count);
+            offset+=count;
+            return new Uint8Array(await part.arrayBuffer());
+          });
+        } finally {
+          if (Platform.OS==='web' && asset.uri.startsWith('blob:')) URL.revokeObjectURL(asset.uri);
+        }
       });
-      if (raw.length > MAX_IMPORT_TEXT_LENGTH) {
-        showMessage('Hiba', 'A kiválasztott mentés túl nagy (legfeljebb 20 millió karakter lehet).');
-        return;
-      }
-      const parsed = JSON.parse(raw);
       await importBackupPayload(parsed, { requireConfirmation: true });
     } catch (err) {
       console.warn('Import hiba', err);
-      showMessage('Hiba', 'Nem sikerült az importálás. Ellenőrizd a JSON fájlt.');
+      showMessage('Nem történt import',backupError(err,'A kiválasztott mentés nem olvasható.'));
     }
   }, [importBackupPayload]);
 
@@ -2736,8 +2683,8 @@ function App() {
         setPasteImportError('Illessz be egy exportált JSON szöveget.');
         return;
       }
-      if (raw.length > MAX_IMPORT_TEXT_LENGTH) {
-        setPasteImportError('A beillesztett mentés túl nagy (legfeljebb 20 millió karakter lehet).');
+      if (pasteImportText.length > MAX_PASTE_LENGTH) {
+        setPasteImportError('20 millió karakternél nagyobb mentést fájlból importálj (legfeljebb 60 MB).');
         return;
       }
 
@@ -2792,7 +2739,7 @@ function App() {
     }
     const parsedStartDate = parseMonthDay(newPeriodStartDate);
     if (!parsedStartDate) {
-      Alert.alert('Hiba', 'Érvénytelen kezdő dátum formátum. Használd az ÉÉÉÉ-HH-NN formátumot!');
+      showMessage('Hibás kezdő dátum', dateHint);
       return;
     }
 
@@ -2801,7 +2748,7 @@ function App() {
     if (newPeriodEndDate.trim()) {
       const parsed = parseMonthDay(newPeriodEndDate);
       if (!parsed) {
-        Alert.alert('Hiba', 'Érvénytelen végdátum formátum. Használd az ÉÉÉÉ-HH-NN formátumot!');
+        showMessage('Hibás végdátum', dateHint);
         return;
       }
       parsedEndDate = parsed;
@@ -2829,29 +2776,8 @@ function App() {
     }
     const monthlyAmount = Math.round(totalAmount / monthsDiff);
 
-    // Automatikusan fizetettnek jelöljük minden érintett hónapot a havi résszel
-    const paidByMonth: Record<string, boolean> = {};
-    const paidByOccurrence: Record<string, boolean> = {};
-    const paidAmounts: Record<string, number> = {};
-    const paidAtByOccurrence: Record<string, string> = {};
-    const paidAt = new Date().toISOString();
-
-    for (let y = startYear; y <= endYear; y++) {
-      const firstMonth = (y === startYear) ? startMonth : 0;
-      const lastMonth = (y === endYear) ? endMonth : 11;
-      for (let m = firstMonth; m <= lastMonth; m++) {
-        const monthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
-        const day = Math.max(1, Math.min(parsedStartDate.dueDay ?? 1, new Date(y, m + 1, 0).getDate()));
-        const occurrenceKey = toLocalDateKey(y, m, day);
-        paidByMonth[monthKey] = true;
-        paidByOccurrence[occurrenceKey] = true;
-        paidAmounts[occurrenceKey] = periodInstallment(totalAmount, monthsDiff, (y - startYear) * 12 + m - startMonth);
-        paidAtByOccurrence[occurrenceKey] = paidAt;
-      }
-    }
-
     setLastSnapshot(tasks);
-    const newTask = normalizeTask({
+    const newTask = normalizeTask(initializePayment({
       id: createId(),
       title: periodSource.title,
       itemType: 'payment',
@@ -2869,13 +2795,8 @@ function App() {
       recurrence: undefined, // Az interval gyerek NEM ismétlődik, csak a megadott időszakban jelenik meg
       paymentType: periodSource.paymentType,
       autoRenew: periodSource.autoRenew,
-      paidByMonth: paidByMonth, // Az intervallum minden hónapja automatikusan fizetve
-      paidByOccurrence,
-      paidAmounts: paidAmounts, // Minden hónap a havi részösszeggel
-      paidAtByOccurrence,
-      deletedOccurrences: {},
       billingPeriodLabel: `Elszámolási időszak: ${formatDateLabel(parsedStartDate)} – ${formatDateLabel(parsedEndDate)}`,
-    });
+    }, true, new Date().toISOString(), startYear));
     setTasks((prev) => [newTask, ...prev]);
     setNewPeriodStartDate('');
     setNewPeriodEndDate('');
@@ -2973,12 +2894,12 @@ function App() {
       : statusTone === 'success'
         ? styles.cardSuccess
         : null;
-    const paidAmount = getOccurrencePaidAmount(
+    const paidAmount = isDisplayOccurrencePaid ? getOccurrencePaidAmount(
       settlementTask,
       displayOccurrenceKey,
       displayYear,
       displayMonth
-    );
+    ) : undefined;
     const visibleNote = task.note?.trim();
     const primaryActionLabel = task.itemType === 'reminder'
       ? (isReminderCompleted ? 'Teljesítés visszavonása' : 'Teljesítve')
@@ -3024,7 +2945,7 @@ function App() {
             <Text style={styles.taskMetaText}>
               {task.itemType === 'reminder'
                 ? 'Emlékeztető'
-                : formatAmount(task.monthlyAmount ?? task.amount)}
+                : entry.settlementConflict ? 'Átfedő időszakok' : formatAmount(entry.settlementAmount)}
             </Text>
           </View>
           {task.paymentType ? (
@@ -3352,7 +3273,8 @@ function App() {
       shopping: 'bevásárlólista és Otthon',
     }[key] ?? key));
     return (
-      <SafeAreaView style={styles.loaderContainer}>
+      <SafeAreaView style={styles.container}>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{flexGrow:1,alignItems:'center',justifyContent:'center',paddingVertical:16}}>
         <View style={styles.storageErrorCard}>
           <MaterialCommunityIcons name="database-alert-outline" size={42} color={colors.warning} />
           <Text style={styles.storageErrorTitle}>Az adatok nem tölthetők be biztonságosan</Text>
@@ -3360,6 +3282,16 @@ function App() {
             Érintett részek: {failedLabels.join(', ')}. Az app nem írta felül a korábbi mentést, és a
             szerkesztést is letiltotta, hogy semmi ne vesszen el.
           </Text>
+          {!!loadReasons.length && <Text style={styles.storageErrorText}>{loadReasons.join('\n')}</Text>}
+          {yearFix && storageLoadErrors.length===1 && <View style={{alignSelf:'stretch',gap:8}}>
+            <Text style={styles.storageErrorText}>{yearFix.issue.title} · {yearFix.issue.field==='dueYear'?'kezdő':'záró'} év: {yearFix.issue.year}</Text>
+            <TextInput style={styles.input} accessibilityLabel="Javított évszám" placeholder="1900–9999"
+              placeholderTextColor={colors.muted} maxLength={4} value={correctYear} keyboardType="number-pad"
+              onChangeText={v=>setCorrectYear(v.replace(/\D/g,''))}/>
+            <Text style={styles.storageErrorHint}>Csak ennek a tételnek az évét és a hibás évhez tartozó előzményeket javítod. Az eredeti lista külön helyi másolatban megmarad.</Text>
+            <TouchableOpacity style={[styles.chip,styles.chipPrimary]} accessibilityRole="button"
+              onPress={()=>void fixStoredYear()}><Text style={styles.chipTextStrong}>Évszám javítása és újratöltés</Text></TouchableOpacity>
+          </View>}
           <TouchableOpacity
             accessibilityRole="button"
             style={[styles.chip, styles.chipPrimary, styles.storageRetryButton]}
@@ -3393,6 +3325,7 @@ function App() {
             Ha a hiba ismétlődik, ne töröld az app adatait; próbálj visszaállítani egy korábbi FizRutin-exportot.
           </Text>
         </View>
+        </ScrollView>
       </SafeAreaView>
     );
   }
@@ -3445,7 +3378,12 @@ function App() {
           tabBarStyle: styles.tabBar,
           tabBarActiveTintColor: colors.accent,
           tabBarInactiveTintColor: colors.muted,
-          tabBarLabelStyle: styles.tabLabel,
+          tabBarLabel: ({ color }) => (
+            <Text numberOfLines={1} adjustsFontSizeToFit maxFontSizeMultiplier={1.2}
+              style={{color,fontFamily:'SpaceGrotesk_600SemiBold',fontSize:viewportWidth<355 ? 10 : 11,marginTop:2}}>
+              {route.name}
+            </Text>
+          ),
           tabBarIcon: ({ color, size }) => {
             const iconName =
               route.name === 'Teendők'
@@ -3471,14 +3409,23 @@ function App() {
             return (
             <TabContent active={activeTab==='Teendők'}>
             <SafeAreaView style={styles.container}>
-              <ScrollView contentContainerStyle={styles.scroll}>
+              <SectionList
+                sections={taskSections}
+                stickySectionHeadersEnabled={false}
+                initialNumToRender={6} windowSize={7} maxToRenderPerBatch={6}
+                contentContainerStyle={styles.taskFeed}
+                keyExtractor={entry=>entry.task.id}
+                renderItem={({item,section})=>renderTeendokCard(item,section.key==='background')}
+                ListHeaderComponent={<View style={styles.feedHeader}>
                 {renderScreenHeader(
                   'check-circle-outline',
                   'Teendők',
-                  'Fizetések és emlékeztetők egy áttekinthető helyen'
+                  homeToday.replace(/-/g,'. ')+'.'
                 )}
                 <HomeShortcut home={home} today={homeToday} open={()=>openHome()}/>
-                <JournalLinks rows={journal.attention} limit={3} open={openJournal}/>
+                {lastAutoSize>=BACKUP_WARNING_BYTES && <Text style={[styles.backupReminderText,{color:colors.warning}]}>
+                  Az utolsó eszközmentés már {formatBackupSize(lastAutoSize)}. Ellenőrizd a tárhelyet és a külső mentést a Beállításokban.
+                </Text>}
                 {externalBackupReminderDue ? (
                   <TouchableOpacity
                     accessibilityRole="button"
@@ -3498,8 +3445,8 @@ function App() {
                     <MaterialCommunityIcons name="chevron-right" size={22} color={colors.subtle} />
                   </TouchableOpacity>
                 ) : null}
-                <View style={styles.dashboardRow}>
-                  <View style={[styles.dashboardCard, taskDashboard.lateCount > 0 && styles.dashboardCardDanger]}>
+                <View style={[styles.dashboardRow,compactWidth && {flexDirection:'column'}]}>
+                  <View style={[styles.dashboardCard,compactWidth && styles.singleSummary, taskDashboard.lateCount > 0 && styles.dashboardCardDanger]}>
                     <View style={styles.dashboardCardHeader}>
                       <MaterialCommunityIcons name="alert-circle-outline" size={18} color={colors.danger} />
                       <Text style={styles.dashboardCardLabel}>Lejárt</Text>
@@ -3507,10 +3454,10 @@ function App() {
                     <Text style={styles.dashboardAmount}>{taskDashboard.lateCount}</Text>
                     <Text style={styles.dashboardCardMeta}>{formatAmount(taskDashboard.lateAmount)}</Text>
                   </View>
-                  <View style={styles.dashboardCard}>
+                  <View style={[styles.dashboardCard,compactWidth && styles.singleSummary]}>
                     <View style={styles.dashboardCardHeader}>
                       <MaterialCommunityIcons name="clock-outline" size={18} color={colors.accent2} />
-                      <Text style={styles.dashboardCardLabel}>Közelgő</Text>
+                      <Text style={styles.dashboardCardLabel}>Ma és később</Text>
                     </View>
                     <Text style={styles.dashboardAmount}>{taskDashboard.upcomingCount}</Text>
                     <Text style={styles.dashboardCardMeta}>{formatAmount(taskDashboard.upcomingAmount)}</Text>
@@ -3537,7 +3484,9 @@ function App() {
                     </TouchableOpacity>
                   </View>
                 ) : null}
-
+                <JournalLinks rows={journal.attention} limit={2} open={openJournal}/>
+                </View>}
+                renderSectionHeader={({section})=>section.key==='active' ? <>
                 <View style={styles.sectionTitleRow}>
                   <Text style={styles.sectionTitle}>Aktív teendők</Text>
                   <View style={styles.sectionCountBadge}>
@@ -3549,12 +3498,8 @@ function App() {
                     <Text style={styles.cardTitle}>Nincs aktuális fizetési vagy emlékeztető teendőd.</Text>
                     <Text style={styles.cardMeta}>A következő esedékesség előtt itt fognak újra megjelenni.</Text>
                   </View>
-                ) : (
-                  activeTeendokEntries.map((entry) => renderTeendokCard(entry))
-                )}
-
-                {backgroundTeendokEntries.length > 0 ? (
-                  <>
+                ) : null}
+                </> : (
                     <TouchableOpacity
                       style={styles.backgroundHeader}
                       accessibilityRole="button"
@@ -3568,13 +3513,8 @@ function App() {
                         {showBackgroundSectionExpanded ? '▲' : '▼'}
                       </Text>
                     </TouchableOpacity>
-
-                    {showBackgroundSectionExpanded
-                      ? backgroundTeendokEntries.map((entry) => renderTeendokCard(entry, true))
-                      : null}
-                  </>
-                ) : null}
-              </ScrollView>
+                )}
+              />
             </SafeAreaView>
             </TabContent>
             );
@@ -3850,24 +3790,18 @@ function App() {
                                         const shouldDimByVisibilityMode = calendarPresentation === 'dimmed';
                                         const startYear = task.dueYear ?? m.year;
                                         const endYear = task.endDueYear ?? startYear;
-                                        const isBillingPeriodBased =
-                                          task.endDueMonth !== undefined && task.monthlyAmount !== undefined;
+                                        const isBillingPeriodBased = isBillingPeriod(task);
                                         const isSplitAcrossMonths =
                                           task.endDueMonth !== undefined &&
                                           (endYear * 12 + task.endDueMonth) > (startYear * 12 + task.dueMonth);
-                                        const intervalLabel =
-                                          task.endDueMonth !== undefined
-                                            ? (task.billingPeriodLabel ??
-                                              `Elszámolási időszak: ${formatDateLabel({
-                                                dueYear: task.dueYear,
-                                                dueMonth: task.dueMonth,
-                                                dueDay: task.dueDay,
-                                              })} – ${formatDateLabel({
-                                                dueYear: task.endDueYear ?? task.dueYear,
-                                                dueMonth: task.endDueMonth,
-                                                dueDay: task.endDueDay ?? task.dueDay,
-                                              })}`)
-                                            : undefined;
+                                        const periodEnd = task.endDueMonth === undefined ? undefined : formatDateLabel({
+                                          dueYear: endYear,
+                                          dueMonth: task.endDueMonth,
+                                          dueDay: task.endDueDay ?? new Date(endYear, task.endDueMonth + 1, 0).getDate(),
+                                        });
+                                        const intervalLabel = periodEnd === undefined ? undefined : isBillingPeriodBased
+                                          ? task.billingPeriodLabel ?? `Elszámolási időszak: ${formatDateLabel(source)} – ${periodEnd}`
+                                          : `Záródátum: ${periodEnd}`;
                                         const compactMeta = [
                                           task.itemType === 'payment' && task.paymentType
                                             ? task.paymentType
@@ -3992,7 +3926,7 @@ function App() {
                                                 style={[styles.monthDeleteButton, styles.calendarCardActionButton]}
                                                 onPress={(event) => {
                                                   event.stopPropagation();
-                                                  if (source.endDueMonth !== undefined) {
+                                                  if (isBillingPeriod(source)) {
                                                     removeTaskOccurrence(source.id, occurrenceKey);
                                                   } else {
                                                     handleDeleteOccurrenceDirect(source, occurrenceYear, occurrenceMonth, occurrenceKey);
@@ -4820,6 +4754,21 @@ function App() {
                   </View>
                   <View style={styles.backupStatusList}>
                     <View style={styles.backupStatusRow}>
+                      <MaterialCommunityIcons name="file-chart-outline" size={17} color={colors.accent2}/>
+                      <Text style={styles.backupStatusText}>
+                        {typeof backupSize==='number' ? 'Jelenlegi JSON-mentés: '+formatBackupSize(backupSize)+' / 60 MB'
+                          : backupSize ?? 'A mentés méretének kiszámítása…'}
+                      </Text>
+                    </View>
+                    {typeof backupSize==='number' && backupSize>=BACKUP_WARNING_BYTES &&
+                      <Text style={[styles.backupStatusText,{color:colors.warning}]}>
+                        {backupSize>MAX_BACKUP_BYTES ? 'A fájl már túllépi a 60 MB-os határt. Ne töröld az app adatait!'
+                          : 'Nagy mentés. Készíts külső JSON-másolatot, és fájlból importálj.'}
+                        {Platform.OS==='android'
+                          ? ' A helyi adatbázis kerete külön 50 MiB. A régi és a módosított adatoknak átmenetileg együtt kell elférniük.'
+                          : ' A visszaállításhoz átmenetileg több helyre lehet szükség.'}
+                      </Text>}
+                    <View style={styles.backupStatusRow}>
                       <MaterialCommunityIcons
                         name={automaticBackupAvailable ? 'check-circle-outline' : 'clock-outline'}
                         size={17}
@@ -5266,7 +5215,13 @@ function App() {
                   <View style={[styles.checkbox, markAsPaidOnCreate && styles.checkboxOn]}>
                     {markAsPaidOnCreate && <View style={styles.checkboxDot} />}
                   </View>
-                  <Text style={styles.checkLabel}>Felvétel fizetettként</Text>
+                  <Text style={styles.checkLabel}>
+                    {paymentType === 'rezsi' && endDate.trim()
+                      ? 'A teljes időszak felvétele fizetettként'
+                      : recurrence || paymentType === 'rezsi'
+                        ? 'Az első alkalom felvétele fizetettként'
+                        : 'Felvétel fizetettként'}
+                  </Text>
                 </TouchableOpacity>
               )}
               {selectedItemType === 'payment' && (
@@ -5284,10 +5239,10 @@ function App() {
               )}
               {selectedItemType === 'payment' && hasCoverage && (
                 <View>
-                  <View style={styles.formRow}>
+                  <View style={styles.dateFields}>
                     <TextInput
                       editable={!taskEditScheduleLocked}
-                      placeholder="Időszak kezdete (YYYY-MM-DD)"
+                      placeholder="Időszak kezdete"
                       placeholderTextColor={colors.muted}
                       keyboardType="numbers-and-punctuation"
                       value={coverageStartDate}
@@ -5297,7 +5252,7 @@ function App() {
                     />
                     <TextInput
                       editable={!taskEditScheduleLocked}
-                      placeholder="Időszak vége (YYYY-MM-DD)"
+                      placeholder="Időszak vége"
                       placeholderTextColor={colors.muted}
                       keyboardType="numbers-and-punctuation"
                       value={coverageEndDate}
@@ -5333,7 +5288,7 @@ function App() {
                   </View>
                 </View>
               )}
-              <View style={styles.formRow}>
+              <View style={styles.dateFields}>
                 <TextInput
                   editable={!taskEditScheduleLocked}
                   placeholder="Kezdő dátum"
@@ -5346,7 +5301,7 @@ function App() {
                 />
                 <TextInput
                   editable={!taskEditScheduleLocked}
-                  placeholder="Befejező dátum (opcionális)"
+                  placeholder="Befejezés (opcionális)"
                   placeholderTextColor={colors.muted}
                   keyboardType="numbers-and-punctuation"
                   value={endDate}
@@ -5467,7 +5422,7 @@ function App() {
                 <View style={styles.formRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.label}>Típus</Text>
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.horizontalChipRow}>
+                    <View style={styles.chipRow}>
                       {(['rezsi', 'előfizetés', 'egyéb', 'nincs összeg'] as const).map((p) => {
                         const disabled = Boolean(
                           taskEditScheduleLocked && p === 'rezsi' && editingTask?.recurrence !== 'havi'
@@ -5489,7 +5444,7 @@ function App() {
                           </TouchableOpacity>
                         );
                       })}
-                    </ScrollView>
+                    </View>
                   </View>
                 </View>
               ) : null}
@@ -5526,7 +5481,7 @@ function App() {
               placeholderTextColor={colors.muted}
               value={pasteImportText}
               onChangeText={setPasteImportText}
-              maxLength={MAX_IMPORT_TEXT_LENGTH}
+              maxLength={MAX_PASTE_LENGTH+1}
               style={[styles.input, styles.pasteImportInput]}
               multiline
               textAlignVertical="top"
@@ -5717,7 +5672,7 @@ function App() {
               <>
                 <View style={styles.periodDivider} />
                 <Text style={styles.detailsSubtitle}>Új időszak hozzáadása</Text>
-                <View style={styles.formRow}>
+                <View style={styles.dateFields}>
                   <TextInput
                     placeholder="Kezdő dátum"
                     placeholderTextColor={colors.muted}
@@ -5925,51 +5880,6 @@ function runReceiptParserSelfTests(): Array<{ id: string; pass: boolean; details
   ];
 }
 
-function parseMonthDay(value: string): { dueMonth: number; dueDay?: number; dueYear?: number } | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-
-  // Teljes formátum: ÉÉÉÉ-HH-NN
-  let match = trimmed.match(/^(\d{4})[\.\/-](\d{1,2})[\.\/-](\d{1,2})$/);
-  if (match) {
-    const [, y, m, d] = match;
-    const year = Number(y);
-    const month = Number(m);
-    const day = Number(d);
-    if ([year, month, day].some((n) => Number.isNaN(n))) return null;
-    if (month < 1 || month > 12) return null;
-    if (day < 1 || day > 31) return null;
-
-    // Ellenőrizzük, hogy a nap érvényes-e az adott hónapban
-    const daysInMonth = new Date(year, month, 0).getDate();
-    if (day > daysInMonth) return null;
-
-    return { dueYear: year, dueMonth: month - 1, dueDay: day };
-  }
-
-  // Év és hónap: ÉÉÉÉ-HH
-  match = trimmed.match(/^(\d{4})[\.\/-](\d{1,2})$/);
-  if (match) {
-    const [, y, m] = match;
-    const year = Number(y);
-    const month = Number(m);
-    if ([year, month].some((n) => Number.isNaN(n))) return null;
-    if (month < 1 || month > 12) return null;
-    return { dueYear: year, dueMonth: month - 1, dueDay: undefined };
-  }
-
-  // Csak év: ÉÉÉÉ
-  match = trimmed.match(/^(\d{4})$/);
-  if (match) {
-    const [, y] = match;
-    const year = Number(y);
-    if (Number.isNaN(year)) return null;
-    return { dueYear: year, dueMonth: 0, dueDay: undefined };
-  }
-
-  return null;
-}
-
 function getSampleTasks(): Task[] {
   return [
     {
@@ -6063,7 +5973,6 @@ function hasTaskOccurrenceHistory(task: Task) {
 
 function materializeMissingPaidAmounts(task: Task) {
   const normalizedTask = normalizeTask(task);
-  const fallbackAmount = normalizedTask.monthlyAmount ?? normalizedTask.amount ?? 0;
   const paidAmounts = { ...(normalizedTask.paidAmounts ?? {}) };
   const paidKeys = new Set<string>();
 
@@ -6087,7 +5996,9 @@ function materializeMissingPaidAmounts(task: Task) {
   paidKeys.forEach((occurrenceKey) => {
     const monthKey = occurrenceKey.slice(0, 7);
     if (paidAmounts[occurrenceKey] === undefined && paidAmounts[monthKey] === undefined) {
-      paidAmounts[occurrenceKey] = fallbackAmount;
+      paidAmounts[occurrenceKey] = plannedForMonth(
+        normalizedTask, Number(occurrenceKey.slice(0, 4)), Number(occurrenceKey.slice(5, 7)) - 1
+      );
     }
   });
 
@@ -6124,13 +6035,6 @@ function normalizeValueRecord<T>(value: unknown, isValue: (candidate: unknown) =
   const entries = Object.entries(value);
   if (!entries.every(([, candidate]) => isValue(candidate))) return null;
   return Object.fromEntries(entries) as Record<string, T>;
-}
-
-function isValidDateKey(value: unknown): value is string {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [year, month, day] = value.split('-').map(Number);
-  const date = new Date(year, month - 1, day);
-  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
 }
 
 function normalizeTask(task: Task): Task {
@@ -6336,7 +6240,7 @@ function toggleTaskPaidOccurrence(
 
   return normalizeTask({
     ...normalizedTask,
-    paid: normalizedTask.recurrence ? false : !current,
+    paid: normalizedTask.recurrence || isBillingPeriod(normalizedTask) ? false : !current,
     paidByMonth,
     paidByOccurrence,
     paidAmounts,
@@ -6348,8 +6252,11 @@ function normalizeImportedTask(raw: any): Task | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
 
   const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+  if (typeof raw.dueMonth!=='number' && !(typeof raw.dueMonth==='string' && /^\d{1,2}$/.test(raw.dueMonth))) return null;
   const dueMonth = Number(raw.dueMonth);
   if (!title || !Number.isInteger(dueMonth) || dueMonth < 0 || dueMonth > 11) return null;
+  if (!validTaskDates({...raw,dueMonth}) || (raw.parentTaskId !== undefined &&
+      (typeof raw.parentTaskId!=='string' || !raw.parentTaskId.trim()))) return null;
 
   const parsedAmount = raw.amount !== undefined ? Number(raw.amount) : undefined;
   const parsedMonthlyAmount = raw.monthlyAmount !== undefined ? Number(raw.monthlyAmount) : undefined;
@@ -6393,10 +6300,11 @@ function normalizeImportedTask(raw: any): Task | null {
     typeof value === 'number' && Number.isFinite(value) && value >= 0
   );
   const paidAtByOccurrence = normalizeValueRecord(raw.paidAtByOccurrence, (value): value is string =>
-    typeof value === 'string' && !Number.isNaN(new Date(value).getTime())
+    validTimestamp(value)
   );
   const deletedOccurrences = normalizeValueRecord(raw.deletedOccurrences, (value): value is boolean => typeof value === 'boolean');
   if (!paidByMonth || !paidByOccurrence || !paidAmounts || !paidAtByOccurrence || !deletedOccurrences) return null;
+  if (!normalizeOccurrenceKeys(raw, [paidByMonth,paidByOccurrence,paidAmounts,paidAtByOccurrence,deletedOccurrences])) return null;
 
   const task: Task = {
     id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : createId(),
@@ -6513,11 +6421,11 @@ function normalizeShoppingItem(raw: unknown): ShoppingItem | null {
   ) return null;
   if (
     value.createdAt !== undefined &&
-    (typeof value.createdAt !== 'string' || Number.isNaN(new Date(value.createdAt).getTime()))
+    !validTimestamp(value.createdAt)
   ) return null;
   if (
     value.completedAt !== undefined &&
-    (typeof value.completedAt !== 'string' || Number.isNaN(new Date(value.completedAt).getTime()))
+    !validTimestamp(value.completedAt)
   ) return null;
   const completed = value.completed === true;
   const id = typeof value.id === 'string' && value.id.trim() ? value.id.trim() : createId();
@@ -6741,34 +6649,6 @@ function formatAmount(amount?: number) {
   return `${getHungarianNumberFormatter().format(amount)} Ft`;
 }
 
-function normalizeAnnualVisibleFromMonth(
-  value: unknown,
-  legacyDisplayMonths: unknown,
-  fallbackMonth: number
-): number {
-  const parsed = Number(value);
-  if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 11) return Math.min(parsed, fallbackMonth);
-
-  // A korábbi verzió több konkrét hónapot tárolt. Az első kiválasztott hónap
-  // felel meg legjobban az új „ettől a hónaptól rendezésig” jelentésnek.
-  if (Array.isArray(legacyDisplayMonths)) {
-    const migratedMonths = legacyDisplayMonths
-      .map((month) => Number(month))
-      .filter((month) => Number.isInteger(month) && month >= 0 && month <= 11)
-      .sort((a, b) => a - b);
-    if (migratedMonths.length > 0) return Math.min(migratedMonths[0], fallbackMonth);
-  }
-
-  return Math.max(0, Math.min(11, fallbackMonth));
-}
-
-function getAnnualVisibleFromMonth(task: Task): number {
-  return normalizeAnnualVisibleFromMonth(
-    task.annualVisibleFromMonth,
-    task.annualDisplayMonths,
-    task.dueMonth
-  );
-}
 
 function getAnnualCalendarFirstVisibleMonth(task: Task, occurrenceYear: number): number {
   if (task.reappearanceMode !== 'daysBeforeDue') {
@@ -6875,70 +6755,6 @@ function formatTaskReappearance(task: Task): string {
   return 'az esedékességi hónap első napján';
 }
 
-function getAnnualPaymentInfo(task: Task, year: number): { paid: boolean; paidAt?: string } {
-  const normalizedTask = normalizeTask(task);
-  const anchorKey = getTaskOccurrenceKey(normalizedTask, year, normalizedTask.dueMonth);
-  const monthKey = toMonthKey(year, normalizedTask.dueMonth);
-  const paid = normalizedTask.paidByOccurrence?.[anchorKey] === true ||
-    normalizedTask.paidByMonth?.[monthKey] === true;
-  return {
-    paid,
-    paidAt: normalizedTask.paidAtByOccurrence?.[anchorKey],
-  };
-}
-
-function isAnnualTaskPaidForYear(task: Task, year: number): boolean {
-  return getAnnualPaymentInfo(task, year).paid;
-}
-
-function formatAnnualPaymentStatus(task: Task, year: number): string | null {
-  const info = getAnnualPaymentInfo(task, year);
-  if (!info.paid) return null;
-  if (!info.paidAt) return `${year}-ban már rendezve`;
-  const paidAt = new Date(info.paidAt);
-  if (Number.isNaN(paidAt.getTime())) return `${year}-ban már rendezve`;
-  return `${year}-ban rendezve · ${paidAt.toLocaleDateString('hu-HU', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  })}`;
-}
-
-function getLastSettlementLabel(task: Task): string | null {
-  const normalizedTask = normalizeTask(task);
-  let latestPaidAt: Date | null = null;
-  for (const timestamp of Object.values(normalizedTask.paidAtByOccurrence ?? {})) {
-    if (typeof timestamp !== 'string') continue;
-    const candidate = new Date(timestamp);
-    if (Number.isNaN(candidate.getTime())) continue;
-    if (!latestPaidAt || candidate > latestPaidAt) latestPaidAt = candidate;
-  }
-
-  if (latestPaidAt) {
-    const paidAt: Date = latestPaidAt;
-    return `Utoljára rendezve: ${paidAt.toLocaleDateString('hu-HU', {
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric',
-    })}`;
-  }
-
-  // Régi mentéseknél még nem volt külön rendezési időpont. Ilyenkor az
-  // utolsó rendezett előfordulást tudjuk biztosan megmutatni.
-  let lastPaidOccurrence: string | null = null;
-  for (const [key, paid] of Object.entries(normalizedTask.paidByOccurrence ?? {})) {
-    if (paid !== true || !/^\d{4}-\d{2}-\d{2}$/.test(key)) continue;
-    if (!lastPaidOccurrence || key > lastPaidOccurrence) lastPaidOccurrence = key;
-  }
-  if (!lastPaidOccurrence) return normalizedTask.paid ? 'Korábban már rendezve' : null;
-  const [year, month, day] = lastPaidOccurrence.split('-').map(Number);
-  const occurrence = new Date(year, month - 1, day);
-  return `Utolsó rendezett időszak: ${occurrence.toLocaleDateString('hu-HU', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  })}`;
-}
 
 function formatDateLabel(date: { dueYear?: number; dueMonth: number; dueDay?: number }) {
   const year = date.dueYear ?? getBudapestToday().getFullYear();
@@ -7564,230 +7380,6 @@ function runPaymentRecurrenceSelfTests(): Array<{ id: string; pass: boolean; det
 }
 
 
-function toDateOnly(value: Date): Date {
-  return new Date(value.getFullYear(), value.getMonth(), value.getDate());
-}
-
-function defaultPredictiveWindowDays(recurrence?: Task['recurrence']): number {
-  const map: Record<NonNullable<Task['recurrence']>, number> = {
-    napi: 1,
-    heti: 3,
-    havi: 7,
-    negyedéves: 14,
-    féléves: 21,
-    éves: 30,
-  };
-  if (!recurrence) return 7;
-  return map[recurrence] ?? 7;
-}
-
-function getOccurrenceRevealDate(task: Task, occurrenceDate: Date): Date {
-  const occurrenceDay = toDateOnly(occurrenceDate);
-
-  if (!task.recurrence) {
-    const revealDate = new Date(occurrenceDay);
-    revealDate.setDate(
-      revealDate.getDate() - (task.predictiveWindowDays ?? defaultPredictiveWindowDays())
-    );
-    return revealDate;
-  }
-
-  const mode = task.reappearanceMode ??
-    (task.predictiveWindowDays !== undefined ? 'daysBeforeDue' : 'periodStart');
-  if (mode === 'daysBeforeDue') {
-    const revealDate = new Date(occurrenceDay);
-    revealDate.setDate(
-      revealDate.getDate() - (task.predictiveWindowDays ?? defaultPredictiveWindowDays(task.recurrence))
-    );
-    return revealDate;
-  }
-
-  if (task.recurrence === 'napi') return occurrenceDay;
-  if (task.recurrence === 'heti') {
-    const monday = new Date(occurrenceDay);
-    const daysSinceMonday = (monday.getDay() + 6) % 7;
-    monday.setDate(monday.getDate() - daysSinceMonday);
-    return monday;
-  }
-  if (task.recurrence === 'éves') {
-    return new Date(occurrenceDay.getFullYear(), getAnnualVisibleFromMonth(task), 1);
-  }
-  return new Date(occurrenceDay.getFullYear(), occurrenceDay.getMonth(), 1);
-}
-
-function getOccurrenceActivityStatus(task: Task, occurrenceDate: Date, today: Date): ActivityStatus | null {
-  const occurrenceDay = toDateOnly(occurrenceDate);
-  const todayDay = toDateOnly(today);
-  const occurrenceKey = toLocalDateKey(occurrenceDay.getFullYear(), occurrenceDay.getMonth(), occurrenceDay.getDate());
-
-  if (isOccurrenceDeleted(task, occurrenceKey)) return null;
-
-  const coveringChildren = getCoveringPeriodChildren(
-    taskStatusSnapshot,
-    task,
-    occurrenceDay.getFullYear(),
-    occurrenceDay.getMonth()
-  );
-  const settlementTask = coveringChildren.length === 1 ? coveringChildren[0] : task;
-  const settlementKey = settlementTask.id === task.id
-    ? occurrenceKey
-    : getTaskOccurrenceKey(settlementTask, occurrenceDay.getFullYear(), occurrenceDay.getMonth());
-  const settled = task.recurrence === 'éves'
-    ? isAnnualTaskPaidForYear(task, occurrenceDay.getFullYear())
-    : coveringChildren.length > 1
-      ? false
-      : isOccurrencePaid(
-          settlementTask,
-          settlementKey,
-          occurrenceDay.getFullYear(),
-          occurrenceDay.getMonth()
-        );
-  if (settled) return 'settled';
-
-  const diffDays = Math.round((occurrenceDay.getTime() - todayDay.getTime()) / 86_400_000);
-  if (diffDays < 0) return 'late';
-  if (diffDays === 0) return 'active';
-
-  if (todayDay.getTime() >= getOccurrenceRevealDate(task, occurrenceDay).getTime()) return 'upcoming';
-
-  return 'background';
-}
-
-function getNextOccurrenceDate(task: Task, occurrenceDate: Date): Date | null {
-  if (!task.recurrence) return null;
-
-  let next: Date;
-  if (task.recurrence === 'napi') {
-    next = new Date(occurrenceDate);
-    next.setDate(next.getDate() + 1);
-  } else if (task.recurrence === 'heti') {
-    next = new Date(occurrenceDate);
-    next.setDate(next.getDate() + 7);
-  } else {
-    const monthIncrement = task.recurrence === 'havi' ? 1 : task.recurrence === 'negyedéves' ? 3 : task.recurrence === 'féléves' ? 6 : 12;
-    const nextYear = occurrenceDate.getFullYear();
-    const nextMonthBase = occurrenceDate.getMonth() + monthIncrement;
-    const normalizedYear = nextYear + Math.floor(nextMonthBase / 12);
-    const normalizedMonth = ((nextMonthBase % 12) + 12) % 12;
-    const nextDay = resolveOccurrenceDay(task, normalizedYear, normalizedMonth);
-    next = new Date(normalizedYear, normalizedMonth, nextDay);
-  }
-
-  if (task.endDueMonth !== undefined) {
-    const endYear = task.endDueYear ?? task.dueYear ?? occurrenceDate.getFullYear();
-    const daysInEndMonth = new Date(endYear, task.endDueMonth + 1, 0).getDate();
-    const endDay = Math.max(1, Math.min(task.endDueDay ?? daysInEndMonth, daysInEndMonth));
-    if (next.getTime() > new Date(endYear, task.endDueMonth, endDay, 23, 59, 59).getTime()) return null;
-  }
-
-  return next;
-}
-
-function getReferenceOccurrenceDateForActivity(task: Task, today: Date): Date | null {
-  const todayDay = toDateOnly(today);
-  const startYear = task.dueYear ?? todayDay.getFullYear();
-  const startMonth = task.dueMonth;
-  const startDay = resolveOccurrenceDay(task, startYear, startMonth);
-  const startDate = new Date(startYear, startMonth, startDay);
-
-  if (!task.recurrence) {
-    const startKey = toLocalDateKey(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
-    return isOccurrenceDeleted(task, startKey) ? null : startDate;
-  }
-
-  let current = new Date(startDate);
-  let prev: Date | null = null;
-  let guard = 0;
-
-  while (current.getTime() <= todayDay.getTime() && guard < 5000) {
-    const currentStatus = getOccurrenceActivityStatus(task, current, todayDay);
-    // A legrégebbi rendezetlen előfordulás nem tűnhet el attól, hogy egy
-    // későbbi hónapot már rendeztek.
-    if (currentStatus === 'late' || currentStatus === 'active' || currentStatus === 'upcoming') {
-      return current;
-    }
-    prev = new Date(current);
-    const next = getNextOccurrenceDate(task, current);
-    if (!next) break;
-    current = next;
-    guard += 1;
-  }
-
-  if (!prev) {
-    let probe: Date | null = current;
-    let probeGuard = 0;
-    while (probe && probeGuard < 5000) {
-      const probeStatus = getOccurrenceActivityStatus(task, probe, todayDay);
-      if (probeStatus !== null) return probe;
-      probe = getNextOccurrenceDate(task, probe);
-      probeGuard += 1;
-    }
-    return null;
-  }
-
-  const prevStatus = getOccurrenceActivityStatus(task, prev, todayDay);
-  if (prevStatus === 'late' || prevStatus === 'active' || prevStatus === 'upcoming') {
-    return prev;
-  }
-
-  let probe: Date | null = current;
-  let probeGuard = 0;
-  while (probe && probeGuard < 5000) {
-    const probeStatus = getOccurrenceActivityStatus(task, probe, todayDay);
-    if (probeStatus !== null) {
-      // A következő ciklus távoli, háttérállapotánál még a legutóbbi rendezett
-      // előfordulást mutatjuk. Amint a következő ciklus aktuálissá válik,
-      // automatikusan arra vált a kártya és a pont ismét üres lesz.
-      if (prevStatus === 'settled' && probeStatus === 'background') return prev;
-      return probe;
-    }
-    probe = getNextOccurrenceDate(task, probe);
-    probeGuard += 1;
-  }
-
-  return prevStatus === 'settled' ? prev : null;
-}
-
-function getTaskActivitySnapshot(task: Task, today: Date): {
-  activityStatus: ActivityStatus;
-  occurrenceDate: Date;
-} | null {
-  const todayDay = toDateOnly(today);
-  const referenceDate = getReferenceOccurrenceDateForActivity(task, todayDay);
-  if (!referenceDate) return null;
-  const status = getOccurrenceActivityStatus(task, referenceDate, todayDay);
-  if (status === null) return null;
-
-  // Ha már rendezett egy előfordulás, de a következő ciklus még nem esedékes,
-  // akkor háttérbe tesszük a taskot.
-  if (status === 'settled' && task.recurrence) {
-    let next = getNextOccurrenceDate(task, referenceDate);
-    let nextStatus: ActivityStatus | null = next ? getOccurrenceActivityStatus(task, next, todayDay) : null;
-
-    while (next && nextStatus === null) {
-      next = getNextOccurrenceDate(task, next);
-      nextStatus = next ? getOccurrenceActivityStatus(task, next, todayDay) : null;
-    }
-
-    if (!next || nextStatus === null) {
-      return { activityStatus: 'settled', occurrenceDate: referenceDate };
-    }
-    if (nextStatus === 'upcoming' || nextStatus === 'active' || nextStatus === 'late') {
-      return { activityStatus: nextStatus, occurrenceDate: next };
-    }
-    return { activityStatus: 'background', occurrenceDate: referenceDate };
-  }
-
-  return { activityStatus: status, occurrenceDate: referenceDate };
-}
-
-function getTaskActivityStatus(task: Task, today: Date): ActivityStatus | null {
-  return getTaskActivitySnapshot(task, today)?.activityStatus ?? null;
-}
-
-function isTaskVisibleInActiveList(status: ActivityStatus): boolean {
-  return status === 'late' || status === 'active' || status === 'upcoming';
-}
 
 function getCalendarOccurrencePresentation(
   isSettledOccurrence: boolean,
@@ -7802,7 +7394,7 @@ function getCalendarOccurrencePresentation(
 function activityStatusLabel(status: ActivityStatus): string {
   const map: Record<ActivityStatus, string> = {
     late: 'Lejárt',
-    active: 'Aktív',
+    active: 'Ma esedékes',
     upcoming: 'Közelgő',
     settled: 'Rendezett',
     background: 'Háttérben',
@@ -7821,116 +7413,6 @@ function activityStatusTone(status: ActivityStatus): DueStatus['tone'] {
   return map[status];
 }
 
-function getDueStatus(task: Task, refDate: Date): DueStatus {
-  // Emlékeztető típusok speciális kezelése
-  if (task.itemType === 'reminder') {
-    const occurrenceKey = getTaskOccurrenceKey(task, refDate.getFullYear(), refDate.getMonth());
-    const completed = task.paidByOccurrence?.[occurrenceKey] === true;
-    return completed ? { label: 'Teljesített', tone: 'success' } : { label: 'Függőben', tone: 'default' };
-  }
-
-  if (task.paid) return { label: 'Fizetve', tone: 'success' };
-
-  const today = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
-
-  // Havi tételek: esedékesség az aktuális hónapban, és prior hónapok elmaradása késés
-  if (task.recurrence === 'havi') {
-    const dueDate = new Date(refDate.getFullYear(), refDate.getMonth(), task.dueDay ?? 15);
-    const diffDays = Math.round((dueDate.getTime() - today.getTime()) / 86_400_000);
-
-    const startYear = task.dueYear ?? refDate.getFullYear();
-    const startMonth = task.dueMonth;
-    const currentIdx = refDate.getFullYear() * 12 + refDate.getMonth();
-    const startIdx = startYear * 12 + startMonth;
-    if (currentIdx >= startIdx) {
-      // ha bármely korábbi hónap nincs fizetve (se az alaptétel, se intervallum gyerek), az késés
-      if (currentIdx > startIdx) {
-        for (let idx = startIdx; idx < currentIdx; idx++) {
-          const y = Math.floor(idx / 12);
-          const m = idx % 12;
-          const key = getTaskOccurrenceKey(task, y, m);
-          const basePaid = isOccurrencePaid(task, key, y, m);
-          // Nézzük, van-e intervallum gyerek ami lefedi ezt a hónapot
-          const hasIntervalChild = getCoveringPeriodChildren(taskStatusSnapshot, task, y, m).some((child) =>
-            isOccurrencePaid(child, getTaskOccurrenceKey(child, y, m), y, m)
-          );
-          if (!basePaid && !hasIntervalChild) {
-            return { label: 'Késés', tone: 'danger' };
-          }
-        }
-      }
-
-      // aktuális hónap kifizetve vagy határidő előtt: rendben
-      const currentKey = getTaskOccurrenceKey(task, refDate.getFullYear(), refDate.getMonth());
-      if (isOccurrencePaid(task, currentKey, refDate.getFullYear(), refDate.getMonth())) return { label: 'Rendben', tone: 'success' };
-      // Nézzük, van-e intervallum gyerek ami lefedi az aktuális hónapot
-      const hasCurrentIntervalChild = getCoveringPeriodChildren(
-        taskStatusSnapshot,
-        task,
-        refDate.getFullYear(),
-        refDate.getMonth()
-      ).some((child) => isOccurrencePaid(
-        child,
-        getTaskOccurrenceKey(child, refDate.getFullYear(), refDate.getMonth()),
-        refDate.getFullYear(),
-        refDate.getMonth()
-      ));
-      if (hasCurrentIntervalChild) return { label: 'Rendben', tone: 'success' };
-      if (diffDays >= 0) return { label: 'Rendben', tone: 'success' }; // határidőig zöld
-      return { label: 'Késés', tone: 'danger' }; // határidő után piros
-    }
-
-    // ha még a kezdő dátum előtt vagyunk
-    return { label: 'Esedékes', tone: 'muted' };
-  }
-
-  // Negyedéves/féléves/éves: a legutóbbi esedékesség státuszát nézzük
-  if (task.recurrence && ['negyedéves', 'féléves', 'éves'].includes(task.recurrence)) {
-    const increment = task.recurrence === 'negyedéves' ? 3 : task.recurrence === 'féléves' ? 6 : 12;
-    const startYear = task.dueYear ?? refDate.getFullYear();
-    const startIdx = startYear * 12 + task.dueMonth;
-    const currentIdx = refDate.getFullYear() * 12 + refDate.getMonth();
-
-    // Még a start előtt vagyunk
-    if (currentIdx < startIdx) {
-      const dueDate = new Date(startYear, task.dueMonth, task.dueDay ?? 15);
-      const diff = Math.round((dueDate.getTime() - today.getTime()) / 86_400_000);
-      if (diff <= 7) return { label: 'Hamarosan', tone: 'warning' };
-      return { label: 'Esedékes', tone: 'muted' };
-    }
-
-    const steps = Math.floor((currentIdx - startIdx) / increment);
-    const latestDueIdx = startIdx + steps * increment; // utolsó esedékesség eddig
-    const dueY = Math.floor(latestDueIdx / 12);
-    const dueM = latestDueIdx % 12;
-    const key = getTaskOccurrenceKey(task, dueY, dueM);
-    const paid = isOccurrencePaid(task, key, dueY, dueM);
-
-    const dueDate = new Date(dueY, dueM, task.dueDay ?? 15);
-    const diff = Math.round((dueDate.getTime() - today.getTime()) / 86_400_000);
-
-    if (!paid) {
-      if (diff < 0) return { label: 'Késés', tone: 'danger' };
-      if (diff <= 7) return { label: 'Hamarosan', tone: 'warning' };
-      return { label: 'Esedékes', tone: 'muted' };
-    }
-
-    // Fizetve a legutóbbi esedékességig: rendben
-    return { label: 'Rendben', tone: 'success' };
-  }
-
-  // Nem ismétlődő / egyéb tételek
-  const dueYear = getTaskYear(task, refDate);
-  const dueDate = new Date(dueYear, task.dueMonth, task.dueDay ?? 15);
-  const diffDays = Math.round((dueDate.getTime() - today.getTime()) / 86_400_000);
-
-  const key = getTaskOccurrenceKey(task, dueYear, task.dueMonth);
-  if (isOccurrencePaid(task, key, dueYear, task.dueMonth)) return { label: 'Rendben', tone: 'success' };
-
-  if (diffDays < 0) return { label: 'Késés', tone: 'danger' };
-  if (diffDays <= 7) return { label: 'Hamarosan', tone: 'warning' };
-  return { label: 'Esedékes', tone: 'muted' };
-}
 
 function pillTone(tone: DueStatus['tone']) {
   const map: Record<DueStatus['tone'], { backgroundColor: string; borderColor: string; color: string }> = {
@@ -7994,8 +7476,8 @@ const styles = StyleSheet.create({
     flex: 1,
     width: '100%',
     overflow: 'hidden',
-    paddingHorizontal: 18,
-    paddingTop: 18,
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.page,
   },
   sceneContainer: {
     overflow: 'hidden',
@@ -8004,6 +7486,9 @@ const styles = StyleSheet.create({
     flex: 1,
     overflow: 'hidden',
   },
+  taskFeed: {paddingBottom:72,gap:12},
+  feedHeader: {gap:10},
+  singleSummary: {flexBasis:'auto',width:'100%',flexDirection:'row',flexWrap:'wrap',alignItems:'center',gap:10},
   scroll: {
     paddingBottom: 72,
     gap: 14,
@@ -8052,7 +7537,7 @@ const styles = StyleSheet.create({
     fontSize: 27,
     lineHeight: 32,
     letterSpacing: -0.65,
-    fontFamily: 'SpaceGrotesk_600SemiBold',
+    fontFamily: fonts.bold,
   },
   screenSubtitle: {
     color: colors.muted,
@@ -8128,6 +7613,9 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontSize: 12,
   },
+  dateFields: {
+    gap: 10,
+  },
   formRow: {
     flexDirection: 'row',
     gap: 12,
@@ -8190,10 +7678,12 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
   },
   chipText: {
+    flexShrink:1,textAlign:'center',
     color: colors.text,
     fontFamily: 'SpaceGrotesk_500Medium',
   },
   chipTextStrong: {
+    flexShrink:1,textAlign:'center',
     color: '#05201c',
     fontFamily: 'SpaceGrotesk_600SemiBold',
   },
@@ -8210,13 +7700,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginTop: 6,
-  },
-  horizontalChipRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 6,
-    paddingRight: 8,
   },
   chipRowWrap: {
     flexDirection: 'row',
@@ -8249,16 +7732,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     borderColor: colors.accent,
   },
-  dashboardCard: {
-    flexGrow: 1,
-    flexBasis: 135,
-    minWidth: 130,
-    backgroundColor: colors.surface,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: 17,
-  },
+  dashboardCard: { ...cardBase, flexGrow:1, flexBasis:135, minWidth:130 },
   backupReminderCard: {
     width: '100%',
     flexDirection: 'row',
@@ -8353,6 +7827,7 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   dashboardCardLabel: {
+    flexShrink:1,
     color: colors.subtle,
     fontSize: 12,
     fontFamily: 'SpaceGrotesk_600SemiBold',
@@ -9168,18 +8643,8 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: 'SpaceGrotesk_500Medium',
   },
-  card: {
-    backgroundColor: colors.surface,
-    borderRadius: 18,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  taskCard: {
-    gap: 12,
-    padding: 16,
-    overflow: 'hidden',
-  },
+  card: cardBase,
+  taskCard: {gap:spacing.group},
   taskCardBackground: {
     backgroundColor: 'rgba(15, 29, 46, 0.68)',
     borderColor: 'rgba(148, 163, 184, 0.18)',
@@ -9291,15 +8756,13 @@ const styles = StyleSheet.create({
   },
   taskPrimaryAction: {
     width: '100%',
-    minHeight: 46,
+    ...controlBase,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     paddingHorizontal: 14,
     paddingVertical: 11,
-    borderRadius: 13,
-    borderWidth: 1,
     borderColor: 'rgba(94, 234, 212, 0.72)',
     backgroundColor: colors.accent,
   },
@@ -9307,14 +8770,7 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(125, 211, 252, 0.42)',
     backgroundColor: 'rgba(125, 211, 252, 0.10)',
   },
-  taskPrimaryActionText: {
-    flexShrink: 1,
-    textAlign: 'center',
-    color: '#05201c',
-    fontSize: 13,
-    lineHeight: 18,
-    fontFamily: 'SpaceGrotesk_600SemiBold',
-  },
+  taskPrimaryActionText: {...actionLabel,color:colors.ink},
   taskPrimaryActionUndoText: {
     color: colors.accent2,
   },
@@ -9325,33 +8781,13 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   taskSecondaryAction: {
-    flexGrow: 1,
-    flexBasis: 88,
-    minWidth: 88,
-    minHeight: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 9,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: 'rgba(29, 48, 69, 0.72)',
+    ...controlBase,flexGrow:1,flexShrink:1,flexBasis:'auto',maxWidth:'100%',
+    flexDirection:'row',alignItems:'center',justifyContent:'center',gap:6,
+    paddingHorizontal:10,paddingVertical:9,
+    borderColor:colors.border,backgroundColor:colors.surfaceStrong,
   },
-  taskSecondaryActionText: {
-    flexShrink: 1,
-    color: colors.subtle,
-    fontSize: 11,
-    lineHeight: 15,
-    textAlign: 'center',
-    fontFamily: 'SpaceGrotesk_600SemiBold',
-  },
-  taskDeleteAction: {
-    borderColor: 'rgba(251, 113, 133, 0.32)',
-    backgroundColor: 'rgba(251, 113, 133, 0.07)',
-  },
+  taskSecondaryActionText: {...actionLabel,color:colors.subtle},
+  taskDeleteAction: dangerBase,
   taskDeleteActionText: {
     color: colors.danger,
   },
@@ -9417,6 +8853,7 @@ const styles = StyleSheet.create({
     fontFamily: 'SpaceGrotesk_600SemiBold',
   },
   sectionDividerTitle: {
+    flexShrink:1,
     marginTop: 0,
     marginBottom: 0,
     color: colors.muted,
@@ -9490,11 +8927,6 @@ const styles = StyleSheet.create({
   },
   hiddenTabItem: {
     display: 'none',
-  },
-  tabLabel: {
-    fontFamily: 'SpaceGrotesk_600SemiBold',
-    fontSize: 10,
-    marginTop: 2,
   },
   calendarHeader: {
     marginBottom: 16,

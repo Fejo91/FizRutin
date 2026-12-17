@@ -59,11 +59,7 @@ export function dayKey(date = new Date()): string {
   return ['year', 'month', 'day'].map(key => parts.find(p => p.type === key)?.value).join('-');
 }
 
-export function validDay(value: unknown): value is string {
-  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(value) || value < '1900-01-01') return false;
-  const d = new Date(value + 'T00:00:00Z');
-  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
-}
+export { isValidDateKey as validDay } from '../dates';
 
 const numberFormat = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 2 });
 export function money(amount?: number): string {
