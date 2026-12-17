@@ -76,7 +76,9 @@ export function getTaskOccurrenceDatesInMonth(task: Task, year: number, month: n
   const day = resolveOccurrenceDay(task, year, month);
   // Az elszámolási időszak minden érintett hónaphoz saját részletet és
   // fizetési kulcsot kap, a záró hónap töredékére is (pl. 01.15–02.10).
-  if (targetIdx === endIdx && task.endDueMonth === month && task.endDueDay !== undefined &&
+  // Egyszeri díjnál az utolsó előfordulás hónapja maga a kezdő hónap,
+  // a megadott zárónap viszont akár egy másik évre is vonatkozhat.
+  if ((task.endDueYear ?? startYear) === year && task.endDueMonth === month && task.endDueDay !== undefined &&
       day > task.endDueDay && !isBillingPeriod(task)) return [];
   return [new Date(year, month, day)];
 }

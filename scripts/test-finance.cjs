@@ -196,6 +196,122 @@ const bounded = {...task,dueYear:2027,dueDay:10,endDueMonth:2,endDueYear:2027,en
 const utility = {...bounded,recurrence:'havi',paymentType:'rezsi',amount:30000,monthlyAmount:10000};
 const initiallyPaid = row => normalizeTask(initializePayment(row,true,'2027-01-01T10:00:00Z',2027));
 
+const {effectiveTaskKind,deletionPlan,recordedPayments,removePlanned}=require('../src/finance/taskEdit');
+const {preparePeriod,periodDraft}=require('../src/finance/billingPeriods');
+const {normalizeImportedTask}=require('./load-app-logic.cjs')(['normalizeImportedTask']);
+const root={...task,recurrence:'havi',paymentType:'rezsi',dueYear:2027,dueDay:10};
+const stamp='2027-01-12T10:00:00Z';
+const createPeriod=(periods,start,end,id='period',editing,amount='30000')=>
+  preparePeriod(root,periods,{start,end,amount},editing,id,stamp,2027);
+
+test('Január 10-től következő január 9-ig – egyszeri biztosítás nem tűnik el és nem ismétlődik',()=>{
+  const row={...bounded,endDueYear:2028,endDueMonth:0,endDueDay:9};
+  assert.deepEqual(buildTaskEntries([row],day).map(c=>c.occurrenceKey),['2027-01-10']);
+  const calendar=Array.from({length:24},(_,i)=>cards(row,2027+Math.floor(i/12),i%12)).flat();
+  assert.deepEqual(calendar.map(t=>t.occurrenceKey),['2027-01-10']);
+  assert.deepEqual(yearly([row],'dueDate',new Date(2028,11,31)).map(y=>y.plannedTotal),[12000]);
+  assert.equal(summary([row],2027,0).remaining,12000);
+  assert.deepEqual(alerts([row]).map(j=>j.notice.identifier.slice(-10)),['2027-01-03','2027-01-10']);
+  assert.deepEqual(alerts([initiallyPaid(row)]),[]);
+  assert.deepEqual(dates({...row,recurrence:'éves'},2028,0),[]);
+  assert.deepEqual(dates({...row,endDueYear:2027},2027,0),[]);
+});
+
+test('Kiadás → rezsi → emlékeztető → heti: ugyanaz a szabály érvényes a kijelzéshez és mentéshez',()=>{
+  assert.equal(effectiveTaskKind('payment','rezsi','heti').recurrence,'havi');
+  const kind=effectiveTaskKind('reminder','rezsi','heti');
+  assert.deepEqual(kind,{itemType:'reminder',paymentType:undefined,recurrence:'heti'});
+  const row=normalizeImportedTask({...bounded,...kind,amount:undefined});
+  assert.deepEqual(dates(row,2027,0).map(d=>d.getDate()),[10,17,24,31]);
+  assert.deepEqual(cards(row,2027,0).map(t=>t.dueDay),[10,17,24,31]);
+  assert.deepEqual(yearly([row],'dueDate',day),[]);
+  assert.deepEqual(effectiveTaskKind('payment','rezsi','havi',row),kind);
+  assert.equal(effectiveTaskKind('reminder','rezsi',undefined).recurrence,undefined);
+});
+
+test('Gyermekidőszak: dupla, részleges, évhatáros átfedés kizárása mentéskor, eltérő szülő engedve',()=>{
+  const first=createPeriod([],'2027-01-10','2027-03-03').period;
+  assert.equal(yearly([root,first],'dueDate',day)[0].paidTotal,30000);
+  const other={...first,parentTaskId:'other'};
+  for (const [a,b] of [['2027-01-10','2027-03-03'],['2027-03-18','2027-04-04'],
+    ['2027-02',''],['2026-12-01','2027-04-30']]) {
+    const result=createPeriod([first],a,b,'second');
+    assert.equal(result.conflict,first);
+    assert.equal(result.period,undefined);
+  }
+  assert.ok(createPeriod([other],'2027-01','2027-02','another').period);
+  assert.ok(createPeriod([first],'2027-04','2027-05','another').period);
+  assert.ok(createPeriod([first],'2027-04','2027-05',first.id).error);
+  const paid=toggle(root,2027,0,8000);
+  assert.equal(preparePeriod(paid,[],{start:'2027-01',end:'',amount:''},undefined,'q',stamp,2027).conflict,paid);
+  const removed={...first,deletedOccurrences:{'2027-02-10':true}};
+  assert.ok(createPeriod([removed],'2027-02','','new').period);
+  assert.ok(createPeriod([],'2027-02-29','','x').error);
+  assert.ok(createPeriod([],'2027-03-02','2027-03-01','x').error);
+});
+
+test('Időszak javítása: önmaga nem akadály, másik időszak igen, eredeti fizetési idő és egyező összeg',()=>{
+  const first=createPeriod([],'2027-11-15','2028-01-10').period;
+  const second=createPeriod([first],'2028-02-01','2028-03-01','other').period;
+  const all=[first,second];
+  assert.equal(createPeriod(all,'2027-12','2028-02','period',first).conflict,second);
+  assert.equal(createPeriod(all,'2028-01','2028-03','other',second).conflict,first);
+  const result=preparePeriod(root,all,{start:'2027-12-31',end:'2028-01-23',amount:'21555'},first,
+    'unused','2028-04-20T08:30:00Z',2028);
+  assert.equal(result.redistributed,true);
+  const fixed=normalizeImportedTask(JSON.parse(JSON.stringify(result.period)));
+  assert.deepEqual(periodDraft(fixed,2026),{start:'2027-12-31',end:'2028-01-23',amount:'21555'});
+  assert.equal(fixed.id,first.id);
+  assert.deepEqual(Object.values(fixed.paidAtByOccurrence),[stamp,stamp]);
+  assert.equal(sum(Object.values(fixed.paidAmounts)),21555);
+  assert.equal(recordedPayments(first),3);
+  assert.equal(recordedPayments(fixed),2);
+  const partial=toggle(first,2027,11);
+  const changed=preparePeriod(root,[partial],{...periodDraft(partial,2027),amount:'90000'},partial,'unused',stamp,2027);
+  assert.equal(changed.redistributed,false);
+  assert.deepEqual(changed.period.paidAmounts,partial.paidAmounts);
+  assert.equal(recordedPayments(changed.period),2);
+  assert.ok(createPeriod([partial],'2027-12-31','2028-01-10','unused',partial).error);
+});
+
+test('Törlés előtt külön cél, érintett tételek száma, havi kulcsok deduplikálása, visszavonáshoz érintetlen eredeti lista',()=>{
+  const first=createPeriod([],'2027-01-10','2027-03-03').period;
+  const second=createPeriod([first],'2027-04','2027-05','other').period;
+  const paid=toggle(root,2027,6,12345);
+  const independent={...task,id:'alone'};
+  const tasks=[paid,first,second,independent];
+  const before=JSON.stringify(tasks);
+  const series=deletionPlan(tasks,{kind:'series',task:first});
+  assert.equal(series.title,'Teljes sorozat törlése?');
+  assert.match(series.message,/2 kapcsolódó időszak · 6 rögzített befizetés/);
+  assert.deepEqual(removePlanned(tasks,series),[independent]);
+  assert.equal(deletionPlan(tasks,{kind:'period',task:paid}),undefined);
+  const one=deletionPlan(tasks,{kind:'period',task:first});
+  assert.match(one.message,/1 kapcsolódó időszak · 3 rögzített befizetés/);
+  assert.deepEqual(removePlanned(tasks,one),[paid,second,independent]);
+  const occurrence=deletionPlan(tasks,{kind:'occurrence',task:first,key:'2027-02-10'});
+  const remaining=removePlanned(tasks,occurrence);
+  assert.equal(remaining.length,4);
+  assert.equal(recordedPayments(remaining[1]),2);
+  assert.equal(summary(remaining,2027,1).remaining,12000);
+  assert.equal(summary(remaining,2027,2).paid,10000);
+  assert.equal(JSON.stringify(tasks),before);
+  assert.equal(recordedPayments(normalizeTask({...root,recurrence:'éves',paidByMonth:{'2027-04':true}})),1);
+  assert.equal(recordedPayments({...root,recurrence:'heti',paidByOccurrence:{'2027-01-10':true,'2027-01-17':true}}),2);
+  assert.match(deletionPlan([independent],{kind:'series',task:independent}).title,/^Tétel törlése/);
+});
+
+test('Heti sorozat egyetlen alkalmának törlésekor a régi havi rendezés többi alkalma megmarad',()=>{
+  const weekly={...root,recurrence:'heti',paidByMonth:{'2027-01':true},paidAmounts:{'2027-01':500}};
+  const plan=key=>deletionPlan([weekly],{kind:'occurrence',task:weekly,key});
+  assert.equal(plan(''),undefined);
+  assert.equal(plan('2027-01-11'),undefined);
+  assert.equal(recordedPayments(weekly),4);
+  const [remaining]=removePlanned([weekly],plan('2027-01-17'));
+  assert.equal(recordedPayments(remaining),3);
+  assert.equal(summary([remaining],2027,0).paid,1500);
+});
+
 test('Egyszeri díj és emlékeztető – a záróhatár nem indít havi sorozatot', () => {
   const [year] = yearly([bounded],'dueDate',day);
   assert.equal(year.plannedTotal,12000);

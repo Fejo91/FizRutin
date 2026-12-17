@@ -38,6 +38,8 @@ import {
   buildFinancialAllocationForOccurrence, createCoverageAllocation, type StatisticsBasis,
 } from './src/finance/statistics';
 import StatisticsScreen from './src/finance/StatisticsScreen';
+import TaskDetails from './src/finance/TaskDetails';
+import { deletionPlan, effectiveTaskKind, removePlanned, type DeleteTarget } from './src/finance/taskEdit';
 import { changeStock, changeDeadline, emptyHome, validateHome, type Home, type Ledger } from './src/home/ledger';
 import { editShopping } from './src/home/shoppingEdit';
 import { clearCompleted, completeShopping, deleteShopping, undoShopping, type StockData } from './src/home/stock';
@@ -729,9 +731,6 @@ function App({restart}: {restart:()=>void}) {
   const [pasteImportText, setPasteImportText] = useState('');
   const [pasteImportError, setPasteImportError] = useState<string | null>(null);
   const [pendingPayment, setPendingPayment] = useState<{ id: string; year: number; month: number; occurrenceKey?: string } | null>(null);
-  const [newPeriodStartDate, setNewPeriodStartDate] = useState('');
-  const [newPeriodEndDate, setNewPeriodEndDate] = useState('');
-  const [newPeriodAmount, setNewPeriodAmount] = useState('');
   const amountInputRef = useRef<TextInput>(null);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [today, setToday] = useState(getBudapestToday());
@@ -1409,6 +1408,9 @@ function App({restart}: {restart:()=>void}) {
     [editingTask, tasks]
   );
 
+  const { itemType: effectiveItemType, paymentType: activePaymentType, recurrence: finalRecurrence } =
+    effectiveTaskKind(selectedItemType, paymentType, recurrence, taskEditScheduleLocked && editingTask ? editingTask : undefined);
+
   const resetTaskForm = useCallback(() => {
     setTitle('');
     setAmount('');
@@ -1463,9 +1465,6 @@ function App({restart}: {restart:()=>void}) {
     setError(null);
     setShowDetailsModal(false);
     setSelectedTask(null);
-    setNewPeriodStartDate('');
-    setNewPeriodEndDate('');
-    setNewPeriodAmount('');
     setShowAddModal(true);
   }, [tasks]);
 
@@ -1482,15 +1481,8 @@ function App({restart}: {restart:()=>void}) {
       setError('A szerkesztett tétel már nem található. Zárd be az ablakot, majd próbáld újra.');
       return;
     }
-    const scheduleLocked = Boolean(
-      sourceTask &&
-      (hasTaskOccurrenceHistory(sourceTask) || tasks.some((task) => task.parentTaskId === sourceTask.id))
-    );
-    const effectiveItemType = scheduleLocked
-      ? (sourceTask?.itemType ?? 'payment')
-      : selectedItemType;
-
-    const amountText = amount.trim();
+    const scheduleLocked = taskEditScheduleLocked;
+    const amountText = effectiveItemType === 'payment' ? amount.trim() : '';
     const totalAmount = amountText ? Number(amountText) : undefined;
     if (totalAmount !== undefined && (!Number.isFinite(totalAmount) || totalAmount < 0)) {
       setError('Az összeg csak nulla vagy pozitív szám lehet.');
@@ -1550,16 +1542,15 @@ function App({restart}: {restart:()=>void}) {
 
     if (
       scheduleLocked &&
-      paymentType === 'rezsi' &&
-      paymentType !== sourceTask?.paymentType &&
+      activePaymentType === 'rezsi' &&
+      activePaymentType !== sourceTask?.paymentType &&
       sourceTask?.recurrence !== 'havi'
     ) {
       setError('Rendezési előzménnyel a „rezsi” típus csak havi ismétlődésnél választható.');
       return;
     }
 
-    const requestedRecurrence = paymentType === 'rezsi' ? 'havi' : recurrence;
-    const finalRecurrence = scheduleLocked ? sourceTask?.recurrence : requestedRecurrence;
+
     const reappearanceDaysText = reappearanceDaysBefore.trim();
     const parsedReappearanceDays = Number(reappearanceDaysText);
     if (
@@ -1618,7 +1609,7 @@ function App({restart}: {restart:()=>void}) {
       : 1;
     const calculatedMonthlyAmount =
       effectiveItemType === 'payment' &&
-      paymentType === 'rezsi' &&
+      activePaymentType === 'rezsi' &&
       hasInterval &&
       totalAmount !== undefined &&
       monthsDiff > 0
@@ -1631,7 +1622,7 @@ function App({restart}: {restart:()=>void}) {
           ? (hasInterval ? Math.round(totalAmount / monthsDiff) : totalAmount)
           : calculatedMonthlyAmount
       : calculatedMonthlyAmount;
-    const billingPeriodLabel = hasInterval && (paymentType==='rezsi' || monthlyAmount!==undefined || sourceTask?.parentTaskId)
+    const billingPeriodLabel = hasInterval && (activePaymentType==='rezsi' || monthlyAmount!==undefined || sourceTask?.parentTaskId)
       ? `Elszámolási időszak: ${formatDateLabel({ dueYear, dueMonth, dueDay })} – ${formatDateLabel({ dueYear: endDueYear, dueMonth: endDueMonth, dueDay: endDueDay })}`
       : undefined;
 
@@ -1650,7 +1641,7 @@ function App({restart}: {restart:()=>void}) {
       monthlyAmount,
       note: note.trim() || undefined,
       recurrence: finalRecurrence,
-      paymentType: effectiveItemType === 'reminder' ? undefined : paymentType,
+      paymentType: activePaymentType,
       autoRenew: sourceTask?.autoRenew ?? false,
       reappearanceMode: finalRecurrence ? reappearanceMode : undefined,
       predictiveWindowDays:
@@ -1736,12 +1727,13 @@ function App({restart}: {restart:()=>void}) {
     hasCoverage,
     markAsPaidOnCreate,
     note,
-    paymentType,
+    activePaymentType,
+    taskEditScheduleLocked,
     reappearanceDaysBefore,
     reappearanceMode,
-    recurrence,
+    finalRecurrence,
     resetTaskForm,
-    selectedItemType,
+    effectiveItemType,
     startDate,
     tasks,
     title,
@@ -1785,131 +1777,10 @@ function App({restart}: {restart:()=>void}) {
     [tasks]
   );
 
-  const removeTask = useCallback(
-    (id: string) => {
-      setLastSnapshot(tasks);
-      const removedTasks = tasks.filter((task) => task.id === id || task.parentTaskId === id);
-      setTasks((prev) => prev.filter((t) => t.id !== id && t.parentTaskId !== id));
-      if (editingTaskId === id || tasks.some((task) => task.id === editingTaskId && task.parentTaskId === id)) {
-        setShowAddModal(false);
-        resetTaskForm();
-      }
-      if (selectedTask?.id === id || selectedTask?.parentTaskId === id) {
-        setShowDetailsModal(false);
-        setSelectedTask(null);
-        setNewPeriodStartDate('');
-        setNewPeriodEndDate('');
-        setNewPeriodAmount('');
-      }
-      if (pendingPayment && removedTasks.some((task) => task.id === pendingPayment.id)) {
-        setShowAmountModal(false);
-        setAmountInput('');
-        setPendingPayment(null);
-      }
-    },
-    [editingTaskId, pendingPayment, resetTaskForm, selectedTask, tasks]
-  );
-
-  const removeTaskOccurrence = useCallback(
-    (id: string, occurrenceKey: string) => {
-      const sourceTask = tasks.find((task) => task.id === id);
-      if (!sourceTask) return;
-      const normalizedTask = normalizeTask(sourceTask);
-      const deletedOccurrences = { ...(normalizedTask.deletedOccurrences || {}) };
-      const paidByOccurrence = { ...(normalizedTask.paidByOccurrence || {}) };
-      const paidByMonth = { ...(normalizedTask.paidByMonth || {}) };
-      const paidAmounts = { ...(normalizedTask.paidAmounts || {}) };
-      const paidAtByOccurrence = { ...(normalizedTask.paidAtByOccurrence || {}) };
-      const [yearStr, monthStr] = occurrenceKey.split('-');
-      const monthKey = `${yearStr}-${monthStr}`;
-
-      deletedOccurrences[occurrenceKey] = true;
-      delete paidByOccurrence[occurrenceKey];
-      delete paidByMonth[occurrenceKey];
-      delete paidByMonth[monthKey];
-      delete paidAmounts[occurrenceKey];
-      delete paidAmounts[monthKey];
-      delete paidAtByOccurrence[occurrenceKey];
-      delete paidAtByOccurrence[monthKey];
-
-      const updatedTask = normalizeTask({
-        ...normalizedTask,
-        deletedOccurrences,
-        paidByOccurrence,
-        paidByMonth,
-        paidAmounts,
-        paidAtByOccurrence,
-      });
-      setLastSnapshot(tasks);
-      setTasks((current) => current.map((task) =>
-        task.id === id ? updatedTask : task
-      ));
-    },
-    [tasks]
-  );
-
   const openAddModalForDate = useCallback((year: number, month: number, day?: number) => {
     const resolvedDay = Math.max(1, Math.min(day ?? 1, new Date(year, month + 1, 0).getDate()));
     openNewTaskModal(toLocalDateKey(year, month, resolvedDay));
   }, [openNewTaskModal]);
-
-  const handleCalendarDelete = useCallback(
-    (task: Task, year: number, month: number, occurrenceKey?: string) => {
-      const targetId = task.parentTaskId || task.id;
-      const sourceTask = tasks.find((t) => t.id === targetId) || task;
-      const targetOccurrenceKey = occurrenceKey || getTaskOccurrenceKey(sourceTask, year, month);
-      const recurring = Boolean(sourceTask.recurrence);
-
-      if (!recurring) {
-        removeTask(targetId);
-        return;
-      }
-
-      Alert.alert(
-        'Törlés típusa',
-        'Ismétlődő tételnél válaszd ki, hogy csak ezt az előfordulást vagy a teljes sorozatot törlöd.',
-        [
-          { text: 'Mégse', style: 'cancel' },
-          {
-            text: 'Csak ez az előfordulás',
-            onPress: () => {
-              removeTaskOccurrence(targetId, targetOccurrenceKey);
-            },
-          },
-          {
-            text: 'Teljes sorozat',
-            style: 'destructive',
-            onPress: () => {
-              removeTask(targetId);
-            },
-          },
-        ]
-      );
-    },
-    [removeTask, removeTaskOccurrence, tasks]
-  );
-
-  const handleDeleteOccurrenceDirect = useCallback(
-    (task: Task, year: number, month: number, occurrenceKey?: string) => {
-      const targetId = task.parentTaskId || task.id;
-      const sourceTask = tasks.find((t) => t.id === targetId) || task;
-      const targetOccurrenceKey = occurrenceKey || getTaskOccurrenceKey(sourceTask, year, month);
-      if (!sourceTask.recurrence) {
-        removeTask(targetId);
-        return;
-      }
-      removeTaskOccurrence(targetId, targetOccurrenceKey);
-    },
-    [removeTask, removeTaskOccurrence, tasks]
-  );
-
-  const handleDeleteSeriesDirect = useCallback(
-    (task: Task) => {
-      const targetId = task.parentTaskId || task.id;
-      removeTask(targetId);
-    },
-    [removeTask]
-  );
 
   const undoLast = useCallback(() => {
     if (!lastSnapshot) return;
@@ -2339,6 +2210,25 @@ function App({restart}: {restart:()=>void}) {
     setDeleteConfirmation({ title, message, onConfirm, ...options });
   }, []);
 
+  const requestTaskDelete = (target: DeleteTarget) => {
+    const plan = deletionPlan(tasks,target);
+    if (!plan) return;
+    requestDeleteConfirmation(plan.title, plan.message, () => {
+      if (tasksRef.current !== tasks || importing.current) {
+        showMessage('A tétellista megváltozott', 'Nem történt törlés. Ellenőrizd újra a tételeket.');
+        return;
+      }
+      const next = removePlanned(tasks,plan);
+      setLastSnapshot(tasks);
+      tasksRef.current = next;
+      setTasks(next);
+      if (target.kind !== 'period') {
+        setShowDetailsModal(false);
+        setSelectedTask(null);
+      }
+    }, {confirmLabel: plan.confirmLabel});
+  };
+
   const handleTeendokSettlementPress = useCallback((
     task: Task,
     settlementTask: Task,
@@ -2481,9 +2371,6 @@ function App({restart}: {restart:()=>void}) {
       resetTaskForm();
       setShowDetailsModal(false);
       setSelectedTask(null);
-      setNewPeriodStartDate('');
-      setNewPeriodEndDate('');
-      setNewPeriodAmount('');
       setShowAmountModal(false);
       setAmountInput('');
       setPendingPayment(null);
@@ -2728,98 +2615,24 @@ function App({restart}: {restart:()=>void}) {
   const closeDetailsModal = useCallback(() => {
     setShowDetailsModal(false);
     setSelectedTask(null);
-    setNewPeriodStartDate('');
-    setNewPeriodEndDate('');
-    setNewPeriodAmount('');
   }, []);
 
-  const addNewPeriod = useCallback(() => {
-    if (!selectedTask) return;
-    const rootTaskId = selectedTask.parentTaskId ?? selectedTask.id;
-    const periodSource = normalizeTask(tasks.find((task) => task.id === rootTaskId) ?? selectedTask);
-    if (periodSource.itemType === 'reminder' || periodSource.recurrence !== 'havi') {
-      Alert.alert('Nem támogatott időszak', 'Elszámolási időszak csak havi fizetési tételhez adható.');
+  const detailsRoot = selectedTask ? taskById.get(selectedTask.parentTaskId ?? selectedTask.id) : undefined;
+  const detailsPeriods = useMemo(() => detailsRoot
+    ? [...(taskChildrenByParentId.get(detailsRoot.id) ?? [])].sort((a,b)=>
+        (getTaskYear(b,today)-getTaskYear(a,today)) || b.dueMonth-a.dueMonth)
+    : [], [detailsRoot,taskChildrenByParentId,today]);
+  const savePeriod = (period: Task, editing?: Task) => {
+    if (tasksRef.current !== tasks || importing.current || (editing && taskById.get(period.id)!==editing)) {
+      showMessage('Az adatok megváltoztak','Nyisd meg újra a tételt. Nem történt módosítás.');
       return;
     }
-    if (!newPeriodStartDate.trim()) {
-      Alert.alert('Hiba', 'Adj meg egy kezdő dátumot!');
-      return;
-    }
-    const parsedStartDate = parseMonthDay(newPeriodStartDate);
-    if (!parsedStartDate) {
-      showMessage('Hibás kezdő dátum', dateHint);
-      return;
-    }
-
-    // Ha van végdátum, ellenőrizze azt is, ha nincs, használja a kezdő dátumot
-    let parsedEndDate = parsedStartDate;
-    if (newPeriodEndDate.trim()) {
-      const parsed = parseMonthDay(newPeriodEndDate);
-      if (!parsed) {
-        showMessage('Hibás végdátum', dateHint);
-        return;
-      }
-      parsedEndDate = parsed;
-    }
-
-    // Számoljuk ki az intervallum hosszát hónapokban
-    const startYear = parsedStartDate.dueYear || today.getFullYear();
-    const endYear = parsedEndDate.dueYear || startYear;
-    const startMonth = parsedStartDate.dueMonth;
-    const endMonth = parsedEndDate.dueMonth;
-    const resolvedStartDay = parsedStartDate.dueDay ?? 1;
-    const resolvedEndDay = parsedEndDate.dueDay ?? new Date(endYear, endMonth + 1, 0).getDate();
-    if (new Date(endYear, endMonth, resolvedEndDay) < new Date(startYear, startMonth, resolvedStartDay)) {
-      Alert.alert('Hiba', 'A záró dátum nem lehet korábbi, mint a kezdő dátum.');
-      return;
-    }
-
-    const monthsDiff = (endYear - startYear) * 12 + (endMonth - startMonth) + 1; // +1 hogy az első és utolsó hónapot is számoljuk
-
-    // Az összeg elosztása
-    const totalAmount = newPeriodAmount ? Number(newPeriodAmount) : periodSource.amount || 0;
-    if (!Number.isFinite(totalAmount) || totalAmount < 0) {
-      Alert.alert('Hiba', 'Az összeg csak nulla vagy pozitív szám lehet.');
-      return;
-    }
-    const monthlyAmount = Math.round(totalAmount / monthsDiff);
-
+    const normalized = normalizeTask(period);
+    const next = editing ? tasks.map(t => t===editing ? normalized : t) : [normalized,...tasks];
     setLastSnapshot(tasks);
-    const newTask = normalizeTask(initializePayment({
-      id: createId(),
-      title: periodSource.title,
-      itemType: 'payment',
-      amount: totalAmount,
-      monthlyAmount: monthlyAmount,
-      dueMonth: parsedStartDate.dueMonth,
-      dueDay: parsedStartDate.dueDay,
-      dueYear: parsedStartDate.dueYear,
-      endDueMonth: parsedEndDate.dueMonth,
-      endDueDay: parsedEndDate.dueDay,
-      endDueYear: parsedEndDate.dueYear,
-      parentTaskId: periodSource.id,
-      paid: false,
-      note: periodSource.note,
-      recurrence: undefined, // Az interval gyerek NEM ismétlődik, csak a megadott időszakban jelenik meg
-      paymentType: periodSource.paymentType,
-      autoRenew: periodSource.autoRenew,
-      billingPeriodLabel: `Elszámolási időszak: ${formatDateLabel(parsedStartDate)} – ${formatDateLabel(parsedEndDate)}`,
-    }, true, new Date().toISOString(), startYear));
-    setTasks((prev) => [newTask, ...prev]);
-    setNewPeriodStartDate('');
-    setNewPeriodEndDate('');
-    setNewPeriodAmount('');
-  }, [selectedTask, newPeriodStartDate, newPeriodEndDate, newPeriodAmount, tasks]);
-
-  const relatedTasks = useMemo(() => {
-    if (!selectedTask) return [];
-    // Ha az alapfeladatot nyitottuk meg, mutasd az összes periódust
-    if (!selectedTask.parentTaskId) {
-      return tasks.filter((t) => t.id === selectedTask.id || t.parentTaskId === selectedTask.id);
-    }
-    // Ha egy periódust nyitottunk meg, mutasd az alapfeladatot és az összes periódust
-    return tasks.filter((t) => t.id === selectedTask.parentTaskId || t.parentTaskId === selectedTask.parentTaskId || t.id === selectedTask.id);
-  }, [selectedTask, tasks]);
+    tasksRef.current = next;
+    setTasks(next);
+  };
 
   const calendarMonths = useMemo(() => Array.from({length:calendarYear===9999 ? 12 : 24},(_,i) => {
     const year = calendarYear + Math.floor(i/12), month = i%12;
@@ -3070,11 +2883,7 @@ function App({restart}: {restart:()=>void}) {
             accessibilityLabel={`Törlés: ${task.title}`}
             onPress={(event) => {
               event.stopPropagation();
-              requestDeleteConfirmation(
-                'Törlés megerősítése',
-                `Biztosan szeretnéd törölni a "${task.title}" tételt?`,
-                () => removeTask(task.id)
-              );
+              requestTaskDelete({kind:'series',task});
             }}
           >
             <MaterialCommunityIcons name="trash-can-outline" size={17} color={colors.danger} />
@@ -3555,6 +3364,11 @@ function App({restart}: {restart:()=>void}) {
                   <TouchableOpacity style={styles.chip} onPress={()=>setJumpOpen(true)}>
                     <Text style={styles.chipText}>{calendarMonths[visibleCalendarIndex]?.label} · Év és hónap választása</Text>
                   </TouchableOpacity>
+                  {lastSnapshot && <TouchableOpacity accessibilityRole="button"
+                    style={styles.undoBannerButton} onPress={undoLast}>
+                    <MaterialCommunityIcons name="undo-variant" size={17} color={colors.accent2}/>
+                    <Text style={styles.undoBannerButtonText}>Utolsó tételmódosítás visszavonása</Text>
+                  </TouchableOpacity>}
                   {jumpOpen && <CalendarJump year={calendarMonths[visibleCalendarIndex]?.year ?? calendarYear}
                     today={today} months={months} close={()=>setJumpOpen(false)} select={selectMonth}/>}
                 </View>
@@ -3937,11 +3751,7 @@ function App({restart}: {restart:()=>void}) {
                                                 style={[styles.monthDeleteButton, styles.calendarCardActionButton]}
                                                 onPress={(event) => {
                                                   event.stopPropagation();
-                                                  if (isBillingPeriod(source)) {
-                                                    removeTaskOccurrence(source.id, occurrenceKey);
-                                                  } else {
-                                                    handleDeleteOccurrenceDirect(source, occurrenceYear, occurrenceMonth, occurrenceKey);
-                                                  }
+                                                  requestTaskDelete({kind:'occurrence',task:source,key:occurrenceKey});
                                                 }}
                                               >
                                                 <Text style={styles.monthDeleteText}>Törlés</Text>
@@ -3951,7 +3761,7 @@ function App({restart}: {restart:()=>void}) {
                                                   style={[styles.monthSeriesDeleteButton, styles.calendarCardActionButton]}
                                                   onPress={(event) => {
                                                     event.stopPropagation();
-                                                    handleDeleteSeriesDirect(task);
+                                                    requestTaskDelete({kind:'series',task:source});
                                                   }}
                                                 >
                                                   <Text style={styles.monthSeriesDeleteText}>Sorozat</Text>
@@ -4885,7 +4695,9 @@ function App({restart}: {restart:()=>void}) {
               />
             </View>
             <Text style={styles.confirmationTitle}>{deleteConfirmation?.title}</Text>
-            <Text style={styles.confirmationMessage}>{deleteConfirmation?.message}</Text>
+            <ScrollView style={{flexShrink:1}}>
+              <Text style={styles.confirmationMessage}>{deleteConfirmation?.message}</Text>
+            </ScrollView>
             <View style={styles.confirmationActions}>
               <TouchableOpacity style={[styles.chip, styles.confirmationAction]} onPress={() => setDeleteConfirmation(null)}>
                 <Text style={styles.chipText}>Mégse</Text>
@@ -5167,7 +4979,7 @@ function App({restart}: {restart:()=>void}) {
                       disabled={taskEditScheduleLocked}
                       style={[
                         styles.chipSmall,
-                        selectedItemType === 'payment' && styles.chipSmallActive,
+                        effectiveItemType === 'payment' && styles.chipSmallActive,
                         taskEditScheduleLocked && styles.buttonDisabled,
                       ]}
                       onPress={() => setSelectedItemType('payment')}
@@ -5175,7 +4987,7 @@ function App({restart}: {restart:()=>void}) {
                       <Text
                         style={[
                           styles.chipSmallText,
-                          selectedItemType === 'payment' && styles.chipSmallTextActive,
+                          effectiveItemType === 'payment' && styles.chipSmallTextActive,
                         ]}
                       >
                         Kiadás
@@ -5185,18 +4997,19 @@ function App({restart}: {restart:()=>void}) {
                       disabled={taskEditScheduleLocked}
                       style={[
                         styles.chipSmall,
-                        selectedItemType === 'reminder' && styles.chipSmallActive,
+                        effectiveItemType === 'reminder' && styles.chipSmallActive,
                         taskEditScheduleLocked && styles.buttonDisabled,
                       ]}
                       onPress={() => {
                         setSelectedItemType('reminder');
+                        setPaymentType(undefined);
                         setMarkAsPaidOnCreate(false);
                       }}
                     >
                       <Text
                         style={[
                           styles.chipSmallText,
-                          selectedItemType === 'reminder' && styles.chipSmallTextActive,
+                          effectiveItemType === 'reminder' && styles.chipSmallTextActive,
                         ]}
                       >
                         Emlékeztető
@@ -5205,7 +5018,7 @@ function App({restart}: {restart:()=>void}) {
                   </View>
                 </View>
               </View>
-              {selectedItemType === 'payment' && (
+              {effectiveItemType === 'payment' && (
                 <View style={styles.formRow}>
                   <TextInput
                     placeholder="Összeg (Ft)"
@@ -5217,7 +5030,7 @@ function App({restart}: {restart:()=>void}) {
                   />
                 </View>
               )}
-              {selectedItemType === 'payment' && !editingTaskId && (
+              {effectiveItemType === 'payment' && !editingTaskId && (
                 <TouchableOpacity
                   style={styles.checkRow}
                   onPress={() => setMarkAsPaidOnCreate((prev) => !prev)}
@@ -5227,15 +5040,15 @@ function App({restart}: {restart:()=>void}) {
                     {markAsPaidOnCreate && <View style={styles.checkboxDot} />}
                   </View>
                   <Text style={styles.checkLabel}>
-                    {paymentType === 'rezsi' && endDate.trim()
+                    {activePaymentType === 'rezsi' && endDate.trim()
                       ? 'A teljes időszak felvétele fizetettként'
-                      : recurrence || paymentType === 'rezsi'
+                      : finalRecurrence
                         ? 'Az első alkalom felvétele fizetettként'
                         : 'Felvétel fizetettként'}
                   </Text>
                 </TouchableOpacity>
               )}
-              {selectedItemType === 'payment' && (
+              {effectiveItemType === 'payment' && (
                 <TouchableOpacity
                   disabled={taskEditScheduleLocked}
                   style={[styles.checkRow, taskEditScheduleLocked && styles.buttonDisabled]}
@@ -5248,7 +5061,7 @@ function App({restart}: {restart:()=>void}) {
                   <Text style={styles.checkLabel}>Ez a befizetés időszakot fed le</Text>
                 </TouchableOpacity>
               )}
-              {selectedItemType === 'payment' && hasCoverage && (
+              {effectiveItemType === 'payment' && hasCoverage && (
                 <View>
                   <View style={styles.dateFields}>
                     <TextInput
@@ -5324,19 +5137,22 @@ function App({restart}: {restart:()=>void}) {
               <View style={styles.formRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.label}>Ismétlődés</Text>
+                  {activePaymentType === 'rezsi' && !taskEditScheduleLocked && (
+                    <Text style={styles.helper}>Rezsiként havonta számolunk. Más ismétlődéshez válts típust.</Text>
+                  )}
                   <View style={[styles.chipRow, styles.chipRowWrap]}>
                     {(['napi', 'heti', 'havi', 'negyedéves', 'féléves', 'éves'] as const).map((r) => (
                       <TouchableOpacity
                         key={r}
-                        disabled={taskEditScheduleLocked}
+                        disabled={taskEditScheduleLocked || activePaymentType === 'rezsi'}
                         style={[
                           styles.chipSmall,
-                          recurrence === r && styles.chipSmallActive,
-                          taskEditScheduleLocked && styles.buttonDisabled,
+                          finalRecurrence === r && styles.chipSmallActive,
+                          (taskEditScheduleLocked || (activePaymentType === 'rezsi' && r !== 'havi')) && styles.buttonDisabled,
                         ]}
-                        onPress={() => setRecurrence(recurrence === r ? undefined : r)}
+                        onPress={() => setRecurrence(finalRecurrence === r ? undefined : r)}
                       >
-                        <Text style={[styles.chipSmallText, recurrence === r && styles.chipSmallTextActive]}>
+                        <Text style={[styles.chipSmallText, finalRecurrence === r && styles.chipSmallTextActive]}>
                           {r.charAt(0).toUpperCase() + r.slice(1)}
                         </Text>
                       </TouchableOpacity>
@@ -5344,7 +5160,7 @@ function App({restart}: {restart:()=>void}) {
                   </View>
                 </View>
               </View>
-              {(paymentType === 'rezsi' ? 'havi' : recurrence) ? (
+              {finalRecurrence ? (
                 <View style={styles.reappearancePanel}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.label}>Rendezés után mikor jelenjen meg újra?</Text>
@@ -5391,7 +5207,7 @@ function App({restart}: {restart:()=>void}) {
                     ) : null}
 
                     {reappearanceMode === 'periodStart' &&
-                    (paymentType === 'rezsi' ? 'havi' : recurrence) === 'éves' ? (
+                    finalRecurrence === 'éves' ? (
                       <>
                         <Text style={[styles.label, styles.reappearanceSubLabel]}>Éves tételnél ettől a hónaptól</Text>
                         <View style={[styles.chipRow, styles.chipRowWrap]}>
@@ -5429,7 +5245,7 @@ function App({restart}: {restart:()=>void}) {
                   </View>
                 </View>
               ) : null}
-              {selectedItemType === 'payment' ? (
+              {effectiveItemType === 'payment' ? (
                 <View style={styles.formRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.label}>Típus</Text>
@@ -5444,12 +5260,12 @@ function App({restart}: {restart:()=>void}) {
                             disabled={disabled}
                             style={[
                               styles.chipSmall,
-                              paymentType === p && styles.chipSmallActive,
+                              activePaymentType === p && styles.chipSmallActive,
                               disabled && styles.buttonDisabled,
                             ]}
-                            onPress={() => setPaymentType(paymentType === p ? undefined : p)}
+                            onPress={() => setPaymentType(activePaymentType === p ? undefined : p)}
                           >
-                            <Text style={[styles.chipSmallText, paymentType === p && styles.chipSmallTextActive]}>
+                            <Text style={[styles.chipSmallText, activePaymentType === p && styles.chipSmallTextActive]}>
                               {p.charAt(0).toUpperCase() + p.slice(1)}
                             </Text>
                           </TouchableOpacity>
@@ -5603,127 +5419,11 @@ function App({restart}: {restart:()=>void}) {
           </View>
         </View>
       </Modal>
-      <Modal
-        visible={showDetailsModal}
-        animationType="slide"
-        transparent
-        onRequestClose={closeDetailsModal}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.detailsModalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>{selectedTask?.title || ''}</Text>
-              <View style={styles.actionsRow}>
-                {selectedTask ? (
-                  <TouchableOpacity onPress={() => openTaskEditor(selectedTask)} style={styles.detailsButton}>
-                    <Text style={styles.detailsButtonText}>Szerkesztés</Text>
-                  </TouchableOpacity>
-                ) : null}
-                <TouchableOpacity onPress={closeDetailsModal} style={styles.closeButton}>
-                  <Text style={styles.closeText}>✕</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-            <Text style={styles.detailsSubtitle}>Rögzített időszakok:</Text>
-            <ScrollView contentContainerStyle={styles.detailsScroll}>
-              {relatedTasks
-                .sort((a, b) => {
-                  const aYear = getTaskYear(a, today);
-                  const bYear = getTaskYear(b, today);
-                  if (aYear !== bYear) return bYear - aYear;
-                  return b.dueMonth - a.dueMonth;
-                })
-                .map((task) => {
-                  const taskYear = getTaskYear(task, today);
-                  const endYear = task.endDueYear || taskYear;
-                  const monthName = months[task.dueMonth];
-                  const endMonthName = task.endDueMonth !== undefined ? months[task.endDueMonth] : monthName;
-                  return (
-                    <View key={task.id} style={styles.periodCard}>
-                      <View style={styles.periodHeader}>
-                        <Text style={styles.periodDate}>
-                          {taskYear}. {monthName.toLowerCase()}{task.dueDay ? ` ${task.dueDay}.` : '.'} → {endYear}. {endMonthName.toLowerCase()}{task.endDueDay ? ` ${task.endDueDay}.` : '.'}
-                        </Text>
-                        <TouchableOpacity
-                          style={styles.periodDelete}
-                          onPress={() => {
-                            Alert.alert(
-                              'Törlés megerősítése',
-                              'Biztosan szeretnéd törölni ezt az időszakot?',
-                              [
-                                { text: 'Mégse', onPress: () => {}, style: 'cancel' },
-                                {
-                                  text: 'Törlés',
-                                  onPress: () => {
-                                    removeTask(task.id);
-                                    if (relatedTasks.length === 1) {
-                                      closeDetailsModal();
-                                    }
-                                  },
-                                  style: 'destructive'
-                                },
-                              ]
-                            );
-                          }}
-                        >
-                          <Text style={styles.periodDeleteIcon}>🗑️</Text>
-                        </TouchableOpacity>
-                      </View>
-                      <Text style={styles.periodAmount}>{formatAmount(task.amount)}</Text>
-                      <Text style={styles.periodMeta}>
-                        {task.recurrence === 'éves'
-                          ? `Évente · ${formatAnnualVisibility(task)}`
-                          : `(${formatAmount(task.amount)}/hó × 1 hó)`}
-                      </Text>
-                    </View>
-                  );
-                })}
-            </ScrollView>
-            {selectedTask?.itemType !== 'reminder' && selectedTask?.recurrence === 'havi' ? (
-              <>
-                <View style={styles.periodDivider} />
-                <Text style={styles.detailsSubtitle}>Új időszak hozzáadása</Text>
-                <View style={styles.dateFields}>
-                  <TextInput
-                    placeholder="Kezdő dátum"
-                    placeholderTextColor={colors.muted}
-                    keyboardType="numbers-and-punctuation"
-                    value={newPeriodStartDate}
-                    onChangeText={(text) => setNewPeriodStartDate(formatDateInput(text))}
-                    style={[styles.input, { flex: 1 }]}
-                    autoCapitalize="none"
-                  />
-                  <TextInput
-                    placeholder="Záró dátum"
-                    placeholderTextColor={colors.muted}
-                    keyboardType="numbers-and-punctuation"
-                    value={newPeriodEndDate}
-                    onChangeText={(text) => setNewPeriodEndDate(formatDateInput(text))}
-                    style={[styles.input, { flex: 1 }]}
-                    autoCapitalize="none"
-                  />
-                </View>
-                <View style={styles.formRow}>
-                  <TextInput
-                    placeholder={`Összeg (opcionális)`}
-                    placeholderTextColor={colors.muted}
-                    keyboardType="numeric"
-                    value={newPeriodAmount}
-                    onChangeText={setNewPeriodAmount}
-                    style={styles.input}
-                  />
-                </View>
-                <TouchableOpacity
-                  style={[styles.chip, styles.chipPrimary]}
-                  onPress={addNewPeriod}
-                >
-                  <Text style={styles.chipTextStrong}>+ Időszak hozzáadása</Text>
-                </TouchableOpacity>
-              </>
-            ) : null}
-          </View>
-        </View>
-      </Modal>
+      {showDetailsModal && detailsRoot && !deleteConfirmation && <TaskDetails root={detailsRoot} periods={detailsPeriods}
+        close={closeDetailsModal} year={today.getFullYear()} editRoot={()=>openTaskEditor(detailsRoot)}
+        reappearance={formatTaskReappearance(detailsRoot)} addId={createId} save={savePeriod}
+        requestDelete={requestTaskDelete}/>}
+
     </NavigationContainer>
   );
 }
@@ -6745,13 +6445,6 @@ function getAnnualCalendarOccurrenceYear(
   return calendarMonthIndex >= nextRevealMonthIndex && calendarMonthIndex < nextDueMonthIndex
     ? nextOccurrenceYear
     : null;
-}
-
-function formatAnnualVisibility(task: Task): string {
-  if (task.reappearanceMode === 'daysBeforeDue') {
-    return `${task.predictiveWindowDays ?? defaultPredictiveWindowDays(task.recurrence)} nappal az esedékesség előtt`;
-  }
-  return `${monthFromLabels[getAnnualVisibleFromMonth(task)]} rendezésig`;
 }
 
 function formatTaskReappearance(task: Task): string {
@@ -7822,6 +7515,8 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(125, 211, 252, 0.09)',
   },
   undoBannerButtonText: {
+    flexShrink: 1,
+    textAlign: 'center',
     color: colors.accent2,
     fontSize: 12,
     fontFamily: 'SpaceGrotesk_600SemiBold',
@@ -8475,6 +8170,7 @@ const styles = StyleSheet.create({
   },
   confirmationCard: {
     width: '100%',
+    maxHeight: '95%',
     maxWidth: 420,
     alignSelf: 'center',
     backgroundColor: '#0d1b2c',
@@ -8509,11 +8205,14 @@ const styles = StyleSheet.create({
   },
   confirmationActions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 10,
     marginTop: 22,
   },
   confirmationAction: {
-    flex: 1,
+    flexBasis: 155,
+    flexGrow: 1,
+    flexShrink: 1,
     alignItems: 'center',
   },
   confirmationDelete: {
@@ -8521,6 +8220,8 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(251, 113, 133, 0.35)',
   },
   confirmationDeleteText: {
+    flexShrink: 1,
+    textAlign: 'center',
     color: '#fecdd3',
     fontFamily: 'SpaceGrotesk_600SemiBold',
   },
@@ -8575,19 +8276,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.danger,
     backgroundColor: 'rgba(239,68,68,0.08)',
-  },
-  detailsButton: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surfaceStrong,
-  },
-  detailsButtonText: {
-    color: colors.subtle,
-    fontSize: 12,
-    fontFamily: 'SpaceGrotesk_600SemiBold',
   },
   reminderToggleButton: {
     paddingHorizontal: 10,
@@ -9523,66 +9211,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 18,
     textAlign: 'center',
-    fontFamily: 'SpaceGrotesk_400Regular',
-  },
-  detailsModalContent: {
-    backgroundColor: '#0d1b2c',
-    borderRadius: 24,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: 20,
-    maxHeight: '85%',
-    minHeight: 400,
-  },
-  detailsSubtitle: {
-    color: colors.subtle,
-    fontSize: 14,
-    fontFamily: 'SpaceGrotesk_500Medium',
-    marginTop: 12,
-    marginBottom: 8,
-  },
-  detailsScroll: {
-    gap: 12,
-    paddingBottom: 8,
-  },
-  periodDivider: {
-    height: 1,
-    backgroundColor: 'rgba(255,255,255,0.1)',
-    marginVertical: 12,
-  },
-  periodCard: {
-    backgroundColor: 'rgba(255,255,255,0.05)',
-    borderRadius: 14,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 6,
-  },
-  periodHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  periodDate: {
-    color: colors.text,
-    fontSize: 15,
-    fontFamily: 'SpaceGrotesk_600SemiBold',
-    flex: 1,
-  },
-  periodDelete: {
-    padding: 6,
-  },
-  periodDeleteIcon: {
-    fontSize: 18,
-  },
-  periodAmount: {
-    color: colors.success,
-    fontSize: 16,
-    fontFamily: 'SpaceGrotesk_600SemiBold',
-  },
-  periodMeta: {
-    color: colors.muted,
-    fontSize: 12,
     fontFamily: 'SpaceGrotesk_400Regular',
   },
   expandIcon: {
