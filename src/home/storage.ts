@@ -1,3 +1,5 @@
+import { beforeRestoreKey } from './backupPolicy';
+
 // A queueAppStorageWrite egy íróra korlátozza az adattár használatát.
 // A commit egyetlen indexcsere. A multiSet a weben részlegesen is sikerülhet,
 // ezért az aktuális index által hivatkozott rekeszt soha nem írjuk felül.
@@ -158,8 +160,68 @@ export function createStorage(store: Store) {
     return String(checksum(JSON.stringify(values)));
   }
 
+  // Teljes importnál nincsenek közös JS-referenciák, de a régi napló akár
+  // több tíz MB-nyi lapja egyezhet. Csak az EGÉSZ tartalom összevetése után
+  // tartjuk meg a régi rekeszt: az ellenőrző összeg csak gyors előszűrés.
+  async function reusePages(entries:StorageEntry[], {index,space}:Snapshot) {
+    const result:StorageEntry[]=[];
+    for (const [key,value] of new Map(entries)) {
+      const old=index[key];
+      if (typeof value==='string') {
+        if (old && 'slot' in old && old.size===value.length && old.sum===checksum(value) &&
+            await getItem(key)===value) continue;
+        result.push([key,value]);
+        continue;
+      }
+      if (!old || !('pages' in old) || old.width!==value.width) {
+        result.push([key,value]);
+        continue;
+      }
+      const changed:PageUpdate['changed']=[];
+      let candidates:{page:number;json:string;parts:string[]}[]=[], partCount=0;
+      const compare=async ()=>{
+        const parts=candidates.flatMap(c=>c.parts);
+        const values=new Map(await store.multiGet(parts));
+        for (const {page,json,parts} of candidates) {
+          if (parts.some(k=>values.get(k)==null)) throw error();
+          if (parts.map(k=>values.get(k)).join('')!==json) changed.push([page,json]);
+        }
+        candidates=[]; partCount=0;
+      };
+      for (const [page,json] of value.changed) {
+        const row=old.pages[page];
+        if (!row || row[2]!==checksum(json)) {
+          changed.push([page,json]);
+          continue;
+        }
+        const parts=fragments(pageKey(space+key,page),row[0],row[1]);
+        candidates.push({page,json,parts});
+        partCount+=parts.length;
+        if (partCount>=16) await compare();
+      }
+      if (partCount) await compare();
+      if (changed.length || value.rows!==old.rows) result.push([key,{...value,changed}]);
+    }
+    return result;
+  }
+
   async function multiSet(entries: StorageEntry[]) {
-    if (entries.length) await commit(entries,await snapshot(),[]);
+    if (!entries.length) return;
+    if (!entries.some(([key])=>key===beforeRestoreKey)) return commit(entries,await snapshot(),[]);
+    const raw=await store.getItem(indexKey);
+    const current=decodeIndex(raw);
+    const changed=await reusePages(entries,current);
+    const writes:[string,string][]=[];
+    try {
+      await commit(changed,current,writes,true);
+    } catch (reason) {
+      // Ha az eredeti index még aktív, egy félbemaradt import újonnan
+      // lefoglalt rekeszei felszabadíthatók. Kétes kimenetelnél nem törlünk.
+      if (writes.length && await store.getItem(indexKey).catch(()=>undefined)===raw) {
+        await store.multiRemove(writes.map(([k])=>k)).catch(()=>undefined);
+      }
+      throw reason;
+    }
   }
 
   // Csak megerősített teljes importnál. Sérült indexből a szabad rekesz sem
@@ -183,7 +245,7 @@ export function createStorage(store: Store) {
     }
   }
 
-  async function commit(entries: StorageEntry[], {index:next,space}: Snapshot, writes: [string,string][]) {
+  async function commit(entries: StorageEntry[], {index:next,space}: Snapshot, writes: [string,string][], batch=false) {
     const obsolete: string[] = [];
     for (const [key, value] of new Map(entries)) {
       const old = next[key];
@@ -215,7 +277,10 @@ export function createStorage(store: Store) {
       next[key] = {rows,width,pages};
     }
     const manifest = encodeIndex(next,space);
-    if (writes.length) await store.multiSet(writes);
+    if (batch) {
+      // Az index csak az összes részlet sikeres írása után cserélődik.
+      for (let i=0;i<writes.length;i+=16) await store.multiSet(writes.slice(i,i+16));
+    } else if (writes.length) await store.multiSet(writes);
     await store.setItem(indexKey, manifest);
     // Az indexcsere utáni takarítás nem teheti sikertelenné a már végleges mentést.
     if (obsolete.length) await store.multiRemove(obsolete).catch(()=>undefined);
